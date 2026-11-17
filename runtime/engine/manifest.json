@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "engine": "4.0.0+official_sparse_cholesky_fix+rigid_cache_parallel+exact_rod_solver+fused_bvh",
+  "binary_sha256": "328b09ce9a7712f81069b8e7f1bb65b997c0a64aa2e616cfec41d9c230b9a133",
+  "python_abi": "CPython 3.12 Windows amd64",
+  "patch_commit": "9ae9bad0100d586646ab69b7aef9050e63e2f878",
+  "default_worker_threads": 3,
+  "python_package": "runtime/engine/python/mujoco"
+}

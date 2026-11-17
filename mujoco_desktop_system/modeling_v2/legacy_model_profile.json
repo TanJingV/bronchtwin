@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "application_entry": "mujoco_desktop_system",
+  "original_ui": "mujoco_desktop_system/window/simulation_window.py",
+  "model": "mujoco_desktop_system/meshes/bronchtwin.xml",
+  "model_sha256": "43819b34b289ef2bea983fe9ed14858822d2840a69cbbaa6d4428422939db721",
+  "render_profile": "enhanced",
+  "process_physics_enabled": true,
+  "model_package_manifest": "mujoco_desktop_system/meshes/model_manifest.json",
+  "version": "0.1.0",
+  "engine_manifest": "runtime/engine/manifest.json",
+  "classic_model": "mujoco_desktop_system/meshes/cable_robot_bronch_final_seg2.xml",
+  "classic_model_sha256": "78e28f0ced03aabf9e82fe4e3efc4283442a592038d35bb957542ac95e97afee",
+  "environment": "bronchtwin",
+  "lung_initial_offset_m": 0.05,
+  "lung_offset_implementation": "rest body translation along insertion axis; breathing remains relative",
+  "contact_timestep_s": 0.0005,
+  "control_period_s": 0.004,
+  "solver_iterations": 500,
+  "solver_tolerance": 1e-10,
+  "lung_collision_triangles": 25000,
+  "lung_collision_radius_m": 0.00025
+}

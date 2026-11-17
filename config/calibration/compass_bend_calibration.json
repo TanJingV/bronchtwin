@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "accepted_for_execution": true,
+  "kind": "angular_compass_amplitude",
+  "direction_count": 4,
+  "direction_gains": [
+    [
+      3.4,
+      4.0
+    ],
+    [
+      4.0,
+      2.35
+    ],
+    [
+      1.72,
+      3.0
+    ],
+    [
+      2.6,
+      1.31
+    ]
+  ],
+  "angular_gains": [
+    [
+      1.3816796898164252,
+      1.3100205121490514,
+      1.390625,
+      1.5223677847678654
+    ],
+    [
+      1.3515084158863702,
+      1.259635107835626,
+      1.2605672378154245,
+      1.4732865909172443
+    ]
+  ],
+  "calibrated_input_max": 0.08,
+  "global_bend_gain": 1.0,
+  "date": "2026-10-09T18:33:56.092400",
+  "angular_order_deg": [
+    0.0,
+    90.0,
+    180.0,
+    270.0
+  ],
+  "controller_units": 4000,
+  "controller_model_mode": true,
+  "probe_roles": {
+    "10": "tip",
+    "11": "moving active-section probe; not fixed reference"
+  },
+  "scope": "Stationary free-space tip heading amplitude; two sections, 4 directions per section.",
+  "extrapolation": "Allowed; normalized compass saturation and controller limits remain.",
+  "full_shape_match_verified": false,
+  "contact_navigation_verified": false,
+  "direction_registration_verified": false
+}

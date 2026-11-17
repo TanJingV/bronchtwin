@@ -1,0 +1,8 @@
+{
+  "dest_addr": "127.0.0.1",
+  "dest_port": 8192,
+  "send_interval": 0.1,
+  "rom_file": "../mujoco_desktop_system/window/8700339.rom",
+  "com_port": "COM3",
+  "baud_rate": 9600
+}

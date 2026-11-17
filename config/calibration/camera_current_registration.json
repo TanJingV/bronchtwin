@@ -1,0 +1,86 @@
+{
+  "kind": "rigid_NDI_world_to_D435_with_tip_marker_offset",
+  "camera_serial": "213622075458",
+  "camera_matrix": [
+    [
+      607.837158203125,
+      0.0,
+      314.95355224609375
+    ],
+    [
+      0.0,
+      606.8204345703125,
+      246.14744567871094
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "rotation_camera_from_world": [
+    [
+      0.06372270813887605,
+      0.06667164493951311,
+      -0.9957380720995394
+    ],
+    [
+      -0.0237212308046211,
+      0.9975851748904462,
+      0.06527727053049999
+    ],
+    [
+      0.9976856818039246,
+      0.019460488171104105,
+      0.06515036242094747
+    ]
+  ],
+  "translation_camera_from_world_mm": [
+    -90.10133139203455,
+    68.9193763441661,
+    228.31817465586263
+  ],
+  "marker_offset_in_probe10_mm": [
+    -4.450769344117459,
+    -1.101303049106005,
+    11.401558573117507
+  ],
+  "optimizer_success": true,
+  "jacobian_condition": 396360.74917107064,
+  "parameters": [
+    -0.034604214098839674,
+    -1.5055806806486027,
+    -0.06827136835414113,
+    -90.10133139203455,
+    68.9193763441661,
+    228.31817465586263,
+    -4.450769344117459,
+    -1.101303049106005,
+    11.401558573117507
+  ],
+  "accepted_for_metric_overlay": false,
+  "limitations": [
+    "Local robot motion only; no external calibration target",
+    "Sensor-to-marker rigid offset is estimated, not independently surveyed",
+    "Repeated-run holdout has been used in previous exploratory diagnostics"
+  ],
+  "training": {
+    "count": 100,
+    "rms_px": 0.1674865002042852,
+    "max_px": 0.505157215782407,
+    "min_depth_mm": 256.5395744732629
+  },
+  "holdout": {
+    "count": 97,
+    "rms_px": 0.28746289273429426,
+    "max_px": 0.8199041110839984,
+    "min_depth_mm": 253.05072914454598
+  },
+  "passes_local_projection_criterion": true,
+  "accepted_for_local_pixel_overlay": true,
+  "projection_criterion": {
+    "rms_px": 5.0,
+    "current_tip_error_px": 5.0,
+    "source": "operator"
+  }
+}

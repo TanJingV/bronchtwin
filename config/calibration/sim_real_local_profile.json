@@ -1,0 +1,212 @@
+{
+  "schema_version": 2,
+  "calibration_kind": "local_pose_response",
+  "accepted_for_hardware": true,
+  "endpoint": "192.168.0.250",
+  "simulation_model_sha256": "27753bd54dfa03e41553fcced474f614e9a9d804ee21f4164719740323963e03",
+  "controller_units": [
+    4000.0,
+    4000.0,
+    4000.0,
+    4000.0,
+    4000.0,
+    4000.0,
+    4000.0
+  ],
+  "matrix_native_per_mm": [
+    [
+      -75.08702928860103,
+      561.7944357661311,
+      -486.7074064775298,
+      178.3250807805546,
+      30.484882374976724,
+      -208.80996315553134,
+      0.0
+    ],
+    [
+      -807.6490907472565,
+      1913.9162017768726,
+      -1106.2671110296155,
+      426.01677478925404,
+      204.64212036136342,
+      -630.6588951506175,
+      0.0
+    ],
+    [
+      -680.4100226773216,
+      397.8827877898663,
+      282.5272348874554,
+      -57.97805717603967,
+      85.95435958475942,
+      -27.976302408719757,
+      0.0
+    ],
+    [
+      -150.1829301135323,
+      194.17885809979722,
+      -43.99592798626487,
+      -27.510831257498022,
+      147.9057461463708,
+      -120.39491488887278,
+      0.0
+    ],
+    [
+      -5.496129415095516,
+      8.260990629746743,
+      -2.764861214651225,
+      -19.415720185805178,
+      17.172073695863734,
+      2.2436464899414403,
+      0.0
+    ],
+    [
+      -173.45883288442792,
+      227.93978086876783,
+      -54.48094798433985,
+      79.84399634853985,
+      -112.45513255917098,
+      32.61113621063114,
+      0.0
+    ],
+    [
+      0.46881460925560864,
+      -0.44572135342764585,
+      -0.023093255827962927,
+      0.04082575472509087,
+      -0.1353752111959287,
+      0.09454945647083787,
+      -0.10104720770608817
+    ]
+  ],
+  "offset_native": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    -0.0085
+  ],
+  "lower_native": [
+    -20.0,
+    -20.0,
+    -20.0,
+    -20.0,
+    -10.0,
+    -20.0,
+    -0.5085
+  ],
+  "upper_native": [
+    20.0,
+    20.0,
+    20.0,
+    20.0,
+    10.0,
+    20.0,
+    0.4915
+  ],
+  "max_rate_native_s": [
+    1.5,
+    1.5,
+    1.5,
+    1.5,
+    1.5,
+    1.5,
+    0.035
+  ],
+  "max_tracking_error_native": [
+    0.08,
+    0.08,
+    0.08,
+    0.08,
+    0.08,
+    0.08,
+    0.08
+  ],
+  "controller_speed_native_s": [
+    100.0,
+    100.0,
+    100.0,
+    100.0,
+    100.0,
+    100.0,
+    0.5
+  ],
+  "fit": {
+    "feature_min": [
+      -0.01,
+      -0.005,
+      -0.04,
+      -0.015,
+      0.0
+    ],
+    "feature_max": [
+      0.01,
+      0.005,
+      0.04,
+      0.015,
+      3.0
+    ],
+    "fit_scope": "local model-derived candidate checked against independent physical commissioning"
+  },
+  "feature_l1_radius_mm": [
+    0.01,
+    0.005,
+    0.04,
+    0.015,
+    3.0
+  ],
+  "pose_validation": {
+    "position_rms_mm": 0.2862193093175091,
+    "orientation_rms_deg": 0.5689794827711335,
+    "image_rms_px": 0.909694773048,
+    "samples": 20,
+    "feature_rank": 5,
+    "source_runs": [
+      "sync_commission_all_features",
+      "sync_commission_feed3"
+    ],
+    "alignment": "one measured initial tip anchor per run; current registration from latest run",
+    "position_max_mm": 0.6654989633131322,
+    "orientation_max_deg": 1.7728456380877717,
+    "image_max_px": 2.2677265369681634,
+    "criteria": {
+      "position_rms_mm": 0.5,
+      "orientation_rms_deg": 2.0,
+      "image_rms_px": 5.0
+    }
+  },
+  "registration": {
+    "rotation_real_from_sim": [
+      [
+        0.11126752537611315,
+        0.05620376625188498,
+        -0.9921999165771888
+      ],
+      [
+        0.9937903085748183,
+        -0.006895827866591257,
+        0.11105525715067383
+      ],
+      [
+        -0.0006003161200230462,
+        -0.9983955049063162,
+        -0.05662203990866298
+      ]
+    ],
+    "translation_mm": [
+      1104.008476924586,
+      -400.0456894642876,
+      -50.38131632732507
+    ],
+    "method": "feed and camera axes, initial tip alignment; validated by this new experiment"
+  },
+  "camera_registration": "camera_current_registration.json",
+  "operating_scope": "Near-straight free-space only; weighted L1 sum of five features <= 1",
+  "limitations": [
+    "No full-workspace calibration; no anatomical contact operation validated",
+    "Weakly excited bending directions remain restricted to small tested amplitudes",
+    "Timing/shape during continuous motion must be evaluated separately from held poses",
+    "World registration anchors the initial tip; active probe 11 is not a fixed reference"
+  ]
+}

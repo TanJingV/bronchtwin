@@ -1,0 +1,26 @@
+# Windows x64 / CPython 3.12. MuJoCo is bundled under runtime/engine.
+numpy==2.0.1
+scipy==1.17.0
+opencv-python==4.13.0.90
+PyQt5==5.15.11
+pyqtgraph==0.14.0
+pyvista==0.46.5
+pyvistaqt==0.11.3
+vtk==9.5.2
+torch==2.5.1
+torchvision==0.20.1
+numpy-stl==3.2.0
+pyserial==3.5
+pyiges==0.3.2
+open3d==0.19.0
+trimesh==5.2.0
+Pillow==11.1.0
+matplotlib==3.10.8
+glfw==2.10.0
+PyOpenGL==3.1.10
+absl-py==2.4.0
+websockets==17.4
+keyboard==0.13.5
+scikit-surgerynditracker==1.0.1
+ndicapi==3.7.2
+trio-unifiedapi==1.2.0
