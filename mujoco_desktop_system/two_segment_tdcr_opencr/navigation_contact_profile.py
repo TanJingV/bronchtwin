@@ -110,8 +110,9 @@ def apply_navigation_contact_profile(model, profile=FIRM_CONTACT_PROFILE):
         raise ValueError("Navigation contact profile requires bronchial_wall_nonconvex")
     if model.flex_dim[flex] != 2:
         raise ValueError("Navigation wall must be an existing triangle flex")
+    robot_types = (int(mujoco.mjtGeom.mjGEOM_CAPSULE), int(mujoco.mjtGeom.mjGEOM_CYLINDER))
     ids = [i for i in range(model.ngeom) if model.geom_contype[i] & 1 and
-           model.geom_type[i] in (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_CYLINDER)]
+           model.geom_type[i] in robot_types]
     ref = (profile.time_constant_s, profile.damping_ratio)
     model.flex_solref[flex] = ref
     model.flex_solimp[flex] = profile.impedance

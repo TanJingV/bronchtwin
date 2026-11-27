@@ -1,4 +1,7 @@
 __pycache__/
 *.pyc
+*.pyo
 .venv*/
 data/
+MUJOCO_LOG.TXT
+/blender_live/gui_diag.log

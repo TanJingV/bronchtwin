@@ -1,0 +1,1005 @@
+diff --git a/src/engine/CMakeLists.txt b/src/engine/CMakeLists.txt
+index 2f421f3..6bac4ba 100644
+--- a/src/engine/CMakeLists.txt
++++ b/src/engine/CMakeLists.txt
+@@ -37,6 +37,10 @@ set(MUJOCO_ENGINE_SRCS
+     engine_core_util.h
+     engine_core_smooth.c
+     engine_core_smooth.h
++    engine_rigid_cache.cc
++    engine_rigid_cache.h
++    engine_rigid_parallel.c
++    engine_rigid_parallel.h
+     engine_crossplatform.cc
+     engine_crossplatform.h
+     engine_derivative.c
+diff --git a/src/engine/engine_collision_driver.c b/src/engine/engine_collision_driver.c
+index 44bdab5..dd6d8cc 100644
+--- a/src/engine/engine_collision_driver.c
++++ b/src/engine/engine_collision_driver.c
+@@ -1475,7 +1475,11 @@ static void makeAAMM(const mjModel* m, mjData* d,
+       mjtNum v[3];
+ 
+       // compute vertex coordinates in given frame
+-      mju_mulMatVec(v, frame, vbase+3*i, 3, 3);
++      for (int row=0; row<3; row++) {
++        const mjtNum* x = vbase+3*i;
++        const mjtNum* a = frame+3*row;
++        v[row] = 0 + (a[0]*x[0] + a[1]*x[1] + a[2]*x[2]);
++      }
+ 
+       // update aamm
+       if (i == 0) {
+diff --git a/src/engine/engine_core_smooth.c b/src/engine/engine_core_smooth.c
+index 8736ea5..92b1e4e 100644
+--- a/src/engine/engine_core_smooth.c
++++ b/src/engine/engine_core_smooth.c
+@@ -1,3 +1,5 @@
++#include "engine/engine_rigid_parallel.h"
++#include "engine/engine_rigid_cache.h"
+ // Copyright 2021 DeepMind Technologies Limited
+ //
+ // Licensed under the Apache License, Version 2.0 (the "License");
+@@ -549,11 +551,19 @@ void mj_flexSkip(const mjModel* m, mjData* d, int skiprigid) {
+     return;
+   }
+ 
++  mj_markStack(d);
++  int* cached = mjSTACKALLOC(d, m->nflex, int);
++  for (int f=0; f < m->nflex; f++) {
++    cached[f] = mji_restoreRigidFlexCache(m, d, f);
++  }
++
+   // geometry updates invalidate the lazily prepared Cartesian stretch Hessian
+   memset(d->flex_hessian_valid, 0, m->nflex * sizeof(mjtBool));
+ 
+   // compute Cartesian positions of flex vertices
+   for (int f=0; f < m->nflex; f++) {
++    if (cached[f]) continue;
++    if (mji_rigidFlexGeometry(m, d, f, 0)) continue;
+     int vstart = m->flex_vertadr[f];
+     int vend = m->flex_vertadr[f] + m->flex_vertnum[f];
+     int nstart = m->flex_nodeadr[f];
+@@ -592,6 +602,8 @@ void mj_flexSkip(const mjModel* m, mjData* d, int skiprigid) {
+ 
+   // compute flex element aabb
+   for (int f=0; f < m->nflex; f++) {
++    if (cached[f]) continue;
++    if (mji_rigidFlexGeometry(m, d, f, 1)) continue;
+     int dim = m->flex_dim[f];
+     mjtNum box[2];
+     mjtNum pad = mj_rodBoxSize(m, f, box) ? mju_max(m->flex_radius[f], mju_norm(box, 2))
+@@ -629,6 +641,8 @@ void mj_flexSkip(const mjModel* m, mjData* d, int skiprigid) {
+   // update flex bhv_aabb_dyn if needed
+   if (!mjDISABLED(mjDSBL_MIDPHASE)) {
+     for (int f=0; f < m->nflex; f++) {
++    if (cached[f]) continue;
++    if (mji_rigidFlexGeometry(m, d, f, 2)) continue;
+       if (m->flex_bvhadr[f] >= 0) {
+         int flex_bvhadr = m->flex_bvhadr[f];
+         int flex_bvhnum = m->flex_bvhnum[f];
+@@ -647,8 +661,12 @@ void mj_flexSkip(const mjModel* m, mjData* d, int skiprigid) {
+     }
+   }
+ 
++  // Capture only recomputed geometry before later force stages.
++  for (int f=0; f < m->nflex; f++) {
++    if (!cached[f]) mji_saveRigidFlexCache(m, d, f);
++  }
++
+   // allocate space
+-  mj_markStack(d);
+   mjtNum* jac1 = mjSTACKALLOC(d, 3*nv, mjtNum);
+   mjtNum* jac2 = mjSTACKALLOC(d, 3*nv, mjtNum);
+   mjtNum* jacdif = mjSTACKALLOC(d, 3*nv, mjtNum);
+diff --git a/src/engine/engine_core_util.c b/src/engine/engine_core_util.c
+index 8c9a548..0386d1e 100644
+--- a/src/engine/engine_core_util.c
++++ b/src/engine/engine_core_util.c
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ 
+ #include "engine/engine_core_util.h"
++#include "engine/engine_rigid_cache.h"
+ 
+ #include <stddef.h>
+ #include <string.h>
+@@ -1567,12 +1568,61 @@ static void flexPointMap(const mjModel* m, const mjData* d, int body, const mjtN
+ // For an interpolated flex (flex_interp != 0), the map factors through the lattice nodes: DOFs <->
+ // lattice nodes, then lattice nodes <-> vertices via flexInterpNodes, mj_flexInterpVert and
+ // flexInterpVertT.
++
++// Record each column in the native vertex/ancestor order. Only immutable inputs
++// are reused; vector products and force accumulation stay in their original order.
++static void buildExactRodMap(const mjModel* m, const mjData* d, int f,
++                             int* rowadr, int* dofs, mjtNum* columns) {
++  int va = m->flex_vertadr[f], count = 0;
++  for (int v=0; v<m->flex_vertnum[f]; v++) {
++    rowadr[v] = count;
++    int body = m->body_weldid[m->flex_vertbodyid[va+v]];
++    if (!m->body_dofnum[body]) continue;
++    int da = m->body_dofadr[body];
++    if (m->body_simple[body] == 2) {
++      for (int j=0; j<m->body_dofnum[body]; j++) {
++        dofs[count] = da+j;
++        mji_copy3(columns+3*count, d->cdof+6*(da+j)+3);
++        count++;
++      }
++      continue;
++    }
++    mjtNum offset[3];
++    mji_sub3(offset,d->flexvert_xpos+3*(va+v),d->subtree_com+3*m->body_rootid[body]);
++    for (int i=da+m->body_dofnum[body]-1; i>=0; i=m->dof_parentid[i]) {
++      dofs[count] = i;
++      mji_cross(columns+3*count,d->cdof+6*i,offset);
++      mji_addTo3(columns+3*count,d->cdof+6*i+3);
++      count++;
++    }
++  }
++  rowadr[m->flex_vertnum[f]] = count;
++}
++
+ static void flexMap(const mjModel* m, mjData* d, int f, mjtNum* res,
+                     const mjtNum* vec, mjtNum scale, int transpose) {
+   int vadr = m->flex_vertadr[f];
+   int vertnum = m->flex_vertnum[f];
+   int interp = m->flex_interp[f];
+   if (!interp) {
++
++    const mjiRodMap* cached = mji_exactRodMap(m,d,f,buildExactRodMap);
++    if (cached) {
++      for (int v=0; v<vertnum; v++) {
++        if (!transpose) mji_zero3(res+3*v);
++        for (int k=cached->rowadr[v]; k<cached->rowadr[v+1]; k++) {
++          int dof = cached->dofs[k];
++          const mjtNum* column = cached->columns+3*k;
++          if (transpose) {
++            res[dof] += scale*mju_dot3(column,vec+3*v);
++          } else {
++            mji_addToScl3(res+3*v,column,vec[dof]);
++          }
++        }
++      }
++      return;
++    }
++
+     for (int v=0; v < vertnum; v++) {
+       if (!transpose) mji_zero3(res + 3*v);
+       flexPointMap(m, d, m->flex_vertbodyid[vadr+v], d->flexvert_xpos + 3*(vadr+v),
+diff --git a/src/engine/engine_derivative.c b/src/engine/engine_derivative.c
+index 0a5969e..6af6068 100644
+--- a/src/engine/engine_derivative.c
++++ b/src/engine/engine_derivative.c
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+ 
+ #include "engine/engine_derivative.h"
++#include "engine/engine_rigid_cache.h"
++#include <string.h>
+ 
+ #include <stddef.h>
+ 
+@@ -1785,6 +1787,22 @@ static int rodHingeStiffness(const mjModel* m, const mjData* d, int f, int h,
+ 
+ // compute res += K_rod * vec for 1D rod bending of flex f, applying J'(W(J vec)) per hinge
+ // without forming the hinge stiffness, see rodHingeWeight
++
++// Build immutable hinge data once per exact physical/material input. Keep the
++// original J'(W(Jv)) multiplication order in flexRod_mul below.
++static void buildExactRodTerms(const mjModel* m, mjData* d, int f,
++                               mjtNum s1, mjtNum s2, mjiRodTerm* terms) {
++  mj_markStack(d);
++  int nh = (int)m->flex_bending[m->flex_bendingadr[f]];
++  const mjtNum* chain = rodChainWeights(m,d,f,s1,s2);
++  for (int h=0; h<nh; h++) {
++    mjiRodTerm* t = terms+h;
++    t->valid = rodHingeWeight(m,d,f,h,s1,s2,chain,t->v,&t->n,t->J,t->W);
++    if (t->valid) t->wt = rodHingeTorsionRow(m,d,f,h,s1,s2,chain,t->psi);
++  }
++  mj_freeStack(d);
++}
++
+ static void flexRod_mul(const mjModel* m, mjData* d, int f, mjtNum* res, const mjtNum* vec,
+                         mjtNum s1, mjtNum s2) {
+   int nvert = m->flex_vertnum[f];
+@@ -1794,12 +1812,19 @@ static void flexRod_mul(const mjModel* m, mjData* d, int f, mjtNum* res, const m
+   mjtNum* wres = mjSTACKALLOC(d, 3*nvert, mjtNum);
+   mj_flexGather(m, d, f, wvec, vec);
+   mju_zero(wres, 3*nvert);
+-  const mjtNum* chain = rodChainWeights(m, d, f, s1, s2);
++  const mjiRodTerm* terms = mji_exactRodTerms(m,d,f,s1,s2,buildExactRodTerms);
++  const mjtNum* chain = terms ? NULL : rodChainWeights(m, d, f, s1, s2);
+ 
+   for (int h = 0; h < nhinge; h++) {
+     int v[4], n;
+     mjtNum J[48], W[16];
+-    if (!rodHingeWeight(m, d, f, h, s1, s2, chain, v, &n, J, W)) {
++    if (terms) {
++      if (!terms[h].valid) continue;
++      n = terms[h].n;
++      memcpy(v,terms[h].v,sizeof(v));
++      memcpy(J,terms[h].J,3*n*n*sizeof(mjtNum));
++      memcpy(W,terms[h].W,n*n*sizeof(mjtNum));
++    } else if (!rodHingeWeight(m, d, f, h, s1, s2, chain, v, &n, J, W)) {
+       continue;
+     }
+ 
+@@ -1824,7 +1849,8 @@ static void flexRod_mul(const mjModel* m, mjData* d, int f, mjtNum* res, const m
+     }
+ 
+     mjtNum j_psi[9];
+-    mjtNum wt = rodHingeTorsionRow(m, d, f, h, s1, s2, chain, j_psi);
++    mjtNum wt = terms ? terms[h].wt : rodHingeTorsionRow(m, d, f, h, s1, s2, chain, j_psi);
++    if (terms && wt > 0) memcpy(j_psi,terms[h].psi,sizeof(j_psi));
+     if (wt > 0) {
+       mjtNum dot = 0;
+       for (int i = 0; i < 3; i++) {
+diff --git a/src/engine/engine_io.c b/src/engine/engine_io.c
+index ac04c3c..a521d40 100644
+--- a/src/engine/engine_io.c
++++ b/src/engine/engine_io.c
+@@ -1,3 +1,4 @@
++#include "engine/engine_rigid_cache.h"
+ // Copyright 2021 DeepMind Technologies Limited
+ //
+ // Licensed under the Apache License, Version 2.0 (the "License");
+@@ -706,6 +707,7 @@ mjModel* mj_loadModelBuffer(const void* buffer, mjtSize buffer_sz) {
+ // de-allocate mjModel
+ void mj_deleteModel(mjModel* m) {
+   if (m) {
++    mji_removeRigidFlexCacheModel(m);
+     freeModelBuffers(m);
+     mju_free(m);
+   }
+@@ -1842,6 +1844,7 @@ void mj_resetDataKeyframe(const mjModel* m, mjData* d, int key) {
+ // de-allocate mjData
+ void mj_deleteData(mjData* d) {
+   if (d) {
++    mji_removeRigidFlexCacheData(d);
+     mju_threadpool(d, 0);
+     freeDataBuffers(d);
+     mju_free(d);
+diff --git a/src/engine/engine_setconst.c b/src/engine/engine_setconst.c
+index 8681b2b..b3f5b50 100644
+--- a/src/engine/engine_setconst.c
++++ b/src/engine/engine_setconst.c
+@@ -1453,7 +1453,7 @@ static void setEfm0Factor(mjModel* m, mjData* d) {
+   int* LT_rownnz = mjSTACKALLOC(d, nbd, int);
+   int* LT_rowadr = mjSTACKALLOC(d, nbd, int);
+   int nnz = mju_cholFactorSymbolic(NULL, m->efm0_L_rownnz, m->efm0_L_rowadr,
+-                                   NULL, LT_rownnz, LT_rowadr, NULL,
++                                   NULL, LT_rownnz, LT_rowadr, NULL, NULL,
+                                    Hu_rownnz, Hu_rowadr, Hu_colind, nbd, d);
+   if (nnz != m->nefm0L) {
+     mj_freeStack(d);
+@@ -1465,15 +1465,16 @@ static void setEfm0Factor(mjModel* m, mjData* d) {
+   // symbolic factorization: filling phase
+   int* LT_colind = mjSTACKALLOC(d, nnz, int);
+   int* LT_map = mjSTACKALLOC(d, nnz, int);
++  int* L_super = mjSTACKALLOC(d, nbd, int);
+   mju_cholFactorSymbolic(m->efm0_L_colind, m->efm0_L_rownnz, m->efm0_L_rowadr,
+-                         LT_colind, LT_rownnz, LT_rowadr, LT_map,
++                         LT_colind, LT_rownnz, LT_rowadr, LT_map, L_super,
+                          Hu_rownnz, Hu_rowadr, Hu_colind, nbd, d);
+ 
+   // numeric factorization
+   mjtNum* scratch = mjSTACKALLOC(d, nbd, mjtNum);
+   int rank = mju_cholFactorNumeric(m->efm0_L, nbd, mjMINVAL,
+                                    m->efm0_L_rownnz, m->efm0_L_rowadr, m->efm0_L_colind,
+-                                   LT_rownnz, LT_rowadr, LT_colind, LT_map,
++                                   LT_rownnz, LT_rowadr, LT_colind, LT_map, L_super,
+                                    Hl_val, Hl_rownnz, Hl_rowadr, Hl_colind, scratch);
+   if (rank != nbd) {
+     // The factor is consumed only when no per-step flex stiffness is assembled (bending-only
+diff --git a/src/engine/engine_solver.c b/src/engine/engine_solver.c
+index 6b1a27b..1ec0f6b 100644
+--- a/src/engine/engine_solver.c
++++ b/src/engine/engine_solver.c
+@@ -1084,6 +1084,7 @@ typedef struct {
+   int* L_colind;          // Cholesky factor column indices               (nL x 1)
+   int* LT_colind;         // Cholesky factor transpose column indices     (nL x 1)
+   int* LT_map;            // CSC-to-CSR index mapping                     (nL x 1)
++  int* L_super;           // Cholesky factor supernode sizes              (nv x 1)
+   mjtNum* L;              // Cholesky factor                              (nL x 1)
+   mjtNum* Lcone;          // Cholesky factor with cone contributions      (nL x 1)
+ 
+@@ -2989,13 +2990,13 @@ static int MakeHessian(const mjModel* m, mjData* d, mjPrimalContext* ctx) {
+ 
+     // count total and row non-zeros of reverse-Cholesky factors L and LT
+     ctx->nL = mju_cholFactorSymbolic(NULL, ctx->L_rownnz, ctx->L_rowadr, NULL,
+-                                     ctx->LT_rownnz, ctx->LT_rowadr, NULL,
++                                     ctx->LT_rownnz, ctx->LT_rowadr, NULL, NULL,
+                                      ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
+                                      nv, d);
+ 
+     // nL is known: check stack space, then allocate L_colind, LT_colind, LT_map, L, Lcone
+-    // L_colind + LT_colind + LT_map + pathcost
+-    size_t nL_int = 3*(size_t)ctx->nL + (size_t)nv;
++    // L_colind + LT_colind + LT_map + pathcost + L_super
++    size_t nL_int = 3*(size_t)ctx->nL + 2*(size_t)nv;
+     size_t nL_num = ctx->is_elliptic ? 2*(size_t)ctx->nL : (size_t)ctx->nL;  // L + Lcone
+     size_t L_bytes =
+         mj_stackBytes(nL_int * sizeof(int), _Alignof(int)) +
+@@ -3012,13 +3013,14 @@ static int MakeHessian(const mjModel* m, mjData* d, mjPrimalContext* ctx) {
+     ctx->LT_colind     = L_intblock + ctx->nL;
+     ctx->LT_map        = L_intblock + 2*ctx->nL;
+     ctx->pathcost      = L_intblock + 3*ctx->nL;
++    ctx->L_super       = L_intblock + 3*ctx->nL + nv;
+     ctx->L             = L_numblock;
+     ctx->Lcone         = ctx->is_elliptic ? L_numblock + ctx->nL : NULL;
+ 
+     // symbolic Cholesky: populate L_colind and LT structures
+     mju_cholFactorSymbolic(ctx->L_colind, ctx->L_rownnz, ctx->L_rowadr,
+                            ctx->LT_colind, ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_map,
+-                           ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
++                           ctx->L_super, ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
+                            nv, d);
+ 
+     // fold gate inputs, fixed for the solve since the L pattern is fixed:
+@@ -3174,7 +3176,7 @@ static void FactorizeHessian(mjData* d, mjPrimalContext* ctx, int flg_recompute)
+       mju_cholFactorNumeric(
+           ctx->L, nv, mjMINVAL,
+           ctx->L_rownnz, ctx->L_rowadr, ctx->L_colind,
+-          ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_colind, ctx->LT_map,
++          ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_colind, ctx->LT_map, ctx->L_super,
+           ctx->H, ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, ctx->cholscratch);
+       ctx->flg_Lvalid = 1;
+     }
+@@ -3244,7 +3246,7 @@ static void HessianConeFolded(mjData* d, mjPrimalContext* ctx) {
+   int rank = mju_cholFactorNumeric(
+       ctx->Lcone, nv, mjMINVAL,
+       ctx->L_rownnz, ctx->L_rowadr, ctx->L_colind,
+-      ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_colind, ctx->LT_map,
++      ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_colind, ctx->LT_map, ctx->L_super,
+       Hcone, ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind,
+       ctx->cholscratch);
+   if (rank < nv && ctx->flg_Hdirty) {
+@@ -3499,7 +3501,7 @@ static void HessianIncremental(mjData* d, mjPrimalContext* ctx, const int* oldst
+     rank = mju_cholFactorNumeric(
+         ctx->L, nv, mjMINVAL,
+         ctx->L_rownnz, ctx->L_rowadr, ctx->L_colind,
+-        ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_colind, ctx->LT_map,
++        ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_colind, ctx->LT_map, ctx->L_super,
+         ctx->H, ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, ctx->cholscratch);
+     ctx->flg_Lvalid = 1;
+     if (rank < nv && ctx->flg_Hdirty) {
+diff --git a/src/engine/engine_util_solve.c b/src/engine/engine_util_solve.c
+index 044d389..1285405 100644
+--- a/src/engine/engine_util_solve.c
++++ b/src/engine/engine_util_solve.c
+@@ -219,7 +219,7 @@ static inline int upperStart(const int* colind, int start, int end, int r) {
+ //   based on ldl_symbolic from 'Algorithm 8xx: a concise sparse Cholesky factorization package'
+ int mju_cholFactorSymbolic(int* restrict L_colind, int* restrict L_rownnz, int* restrict L_rowadr,
+                            int* restrict LT_colind, int* restrict LT_rownnz,
+-                           int* restrict LT_rowadr, int* restrict LT_map,
++                           int* restrict LT_rowadr, int* restrict LT_map, int* restrict L_super,
+                            const int* restrict rownnz, const int* restrict rowadr,
+                            const int* restrict colind, int n, mjData* d) {
+   // d supplies stack scratch; if NULL, scratch is heap-allocated
+@@ -281,7 +281,7 @@ int mju_cholFactorSymbolic(int* restrict L_colind, int* restrict L_rownnz, int*
+     return nnz;
+   }
+ 
+-  // filling phase: populate L_colind, LT_colind, and LT_map
++  // filling phase: populate L_colind, LT_colind, LT_map and L_super
+   // cursor[i] tracks next write slot in row i of L (filled right-to-left as r decreases)
+   int* restrict cursor = d ? mjSTACKALLOC(d, n, int) : (int*) mju_malloc(sizeof(int)*n);
+ 
+@@ -303,11 +303,15 @@ int mju_cholFactorSymbolic(int* restrict L_colind, int* restrict L_rownnz, int*
+ 
+     // loop over non-zero columns of upper triangle (> r)
+     int end = rowadr[r] + rownnz[r];
++    int overlap = 0;
+     for (int c=upperStart(colind, rowadr[r], end, r); c < end; c++) {
+       int i = colind[c];
+ 
+       // traverse elimination tree from i toward root, stop when row is already flagged for r
+       while (flag[i] != r) {
++        // count rows of LT[r+1] (still flagged r+1) that are also in LT[r]
++        overlap += (flag[i] == r + 1);
++
+         // record column r in L[i] and row i (with its L index) in LT[r]
+         int L_idx = cursor[i]--;
+         L_colind[L_idx] = r;
+@@ -325,6 +329,24 @@ int mju_cholFactorSymbolic(int* restrict L_colind, int* restrict L_rownnz, int*
+         i = p;
+       }
+     }
++
++    // rows r+1 and r merge iff r+1 is a child of r with the same remaining columns in L, and
++    // LT[r] = LT[r+1] + {r}: equal counts alone do not imply equal descendant rows
++    if (r < n-1) {
++      L_super[r+1] = (parent[r+1] == r &&
++                      L_rownnz[r] == L_rownnz[r+1] - 1 &&
++                      LT_rownnz[r] == LT_rownnz[r+1] + 1 &&
++                      overlap == LT_rownnz[r+1]);
++    }
++  }
++
++  // supernode sizes: L_super[r] = number of rows r, r-1, ... (up to 3) that merge
++  if (n > 0) {
++    L_super[0] = 0;
++  }
++  for (int r=n-1; r >= 0; r--) {
++    int merge = L_super[r];
++    L_super[r] = 1 + merge + (merge && r > 0 && L_super[r-1]);
+   }
+ 
+   if (d) {
+@@ -701,13 +723,13 @@ int cholFactorSupernode(
+ 
+ // numeric reverse-Cholesky: compute L values given fixed sparsity pattern, returns rank
+ //  L_colind must already contain the correct sparsity pattern (from mju_cholFactorSymbolic)
+-//  LT_map[k] gives index in L for LT_colind[k]
++//  LT_map[k] gives index in L for LT_colind[k], L_super gives supernode sizes
+ int mju_cholFactorNumeric(mjtNum* restrict L, int n, mjtNum mindiag,
+                           const int* restrict L_rownnz, const int* restrict L_rowadr,
+                           const int* restrict L_colind,
+                           const int* restrict LT_rownnz, const int* restrict LT_rowadr,
+                           const int* restrict LT_colind, const int* restrict LT_map,
+-                          const mjtNum* restrict H,
++                          const int* restrict L_super, const mjtNum* restrict H,
+                           const int* restrict H_rownnz, const int* restrict H_rowadr,
+                           const int* restrict H_colind, mjtNum* restrict scratch) {
+   int rank = n;
+@@ -721,7 +743,6 @@ int mju_cholFactorNumeric(mjtNum* restrict L, int n, mjtNum mindiag,
+   for (int r=n-1; r >= 0; r -= ns) {
+     int L_adr = L_rowadr[r];
+     int L_nnz = L_rownnz[r];
+-    const int* restrict L_colptr = L_colind + L_adr;
+     mjtNum* restrict Lptr = L + L_adr;
+ 
+     int LT_nnz = LT_rownnz[r];
+@@ -756,15 +777,8 @@ int mju_cholFactorNumeric(mjtNum* restrict L, int n, mjtNum mindiag,
+       continue;
+     }
+ 
+-    // detect target supernode size ns in {1, 2, 3}: consecutive rows (r, r-1, ...) that share
+-    // the exact same off-diagonal columns in L and the exact same descendant rows c > r in LT
+-    ns = 1;
+-    while (ns < 3 && r - ns >= 0 && L_nnz > ns &&
+-           L_colptr[L_nnz-1-ns] == r - ns &&
+-           L_rownnz[r-ns] == L_nnz - ns &&
+-           LT_rownnz[r-ns] == LT_nnz + ns) {
+-      ns++;
+-    }
++    // supernode size from the symbolic phase
++    ns = L_super[r];
+ 
+     // pass ns as a compile-time literal so cholFactorSupernode specializes per supernode size
+     if (ns == 3) {
+diff --git a/src/engine/engine_util_solve.h b/src/engine/engine_util_solve.h
+index 73922ed..db9d6f6 100644
+--- a/src/engine/engine_util_solve.h
++++ b/src/engine/engine_util_solve.h
+@@ -40,13 +40,15 @@ MJAPI int mju_cholFactorSparse(mjtNum* mat, int n, mjtNum mindiag,
+ // symbolic reverse-Cholesky: compute both L (CSR) and LT (CSC) structures
+ //   if L_colind is NULL, perform counting logic (fill rownnz/rowadr arrays and return total nnz)
+ //   if L_colind is not NULL, assume rownnz/rowadr are precomputed and fill colind/map arrays
++//   if L_colind is not NULL, also fill L_super (n x 1): the number of rows r, r-1, ... (up to 3)
++//   that can be factored together as a supernode with top row r
+ //   reads pattern from upper triangle
+ //   d may be NULL: scratch is then heap-allocated
+ //   based on ldl_symbolic from 'Algorithm 8xx: a concise sparse Cholesky factorization package'
+ MJAPI int mju_cholFactorSymbolic(int* L_colind, int* L_rownnz, int* L_rowadr,
+                                  int* LT_colind, int* LT_rownnz, int* LT_rowadr, int* LT_map,
+-                                 const int* rownnz, const int* rowadr, const int* colind,
+-                                 int n, mjData* d);
++                                 int* L_super, const int* rownnz, const int* rowadr,
++                                 const int* colind, int n, mjData* d);
+ 
+ // symbolic reverse-Cholesky of a matrix of dense bs x bs blocks, from its block pattern: the same
+ // L arrays, entry for entry, as mju_cholFactorSymbolic computes from the dof-level pattern that
+@@ -66,12 +68,12 @@ MJAPI int mju_cholFactorSymbolicBlocked(int* L_colind, int* L_rownnz, int* L_row
+ 
+ // numeric reverse-Cholesky: compute L values given fixed sparsity pattern, returns rank
+ //  L_colind must already contain the correct sparsity pattern (from mju_cholFactorSymbolic)
+-//  LT_map[k] gives index in L for LT_colind[k]
++//  LT_map[k] gives index in L for LT_colind[k], L_super gives supernode sizes
+ //  scratch: caller-provided workspace of size n, contents ignored
+ MJAPI int mju_cholFactorNumeric(mjtNum* L, int n, mjtNum mindiag,
+                                 const int* L_rownnz, const int* L_rowadr, const int* L_colind,
+                                 const int* LT_rownnz, const int* LT_rowadr, const int* LT_colind,
+-                                const int* LT_map, const mjtNum* H,
++                                const int* LT_map, const int* L_super, const mjtNum* H,
+                                 const int* H_rownnz, const int* H_rowadr, const int* H_colind,
+                                 mjtNum* scratch);
+ 
+diff --git a/src/user/user_model.cc b/src/user/user_model.cc
+index 89e588c..cf03e48 100644
+--- a/src/user/user_model.cc
++++ b/src/user/user_model.cc
+@@ -2439,6 +2439,7 @@ void mjCModel::SetSizes() {
+                                                   LT_rownnz.data(),
+                                                   LT_rowadr.data(),
+                                                   NULL,
++                                                  NULL,
+                                                   u_rownnz.data(),
+                                                   u_rowadr.data(),
+                                                   u_colind.data(),
+diff --git a/src/engine/engine_rigid_cache.cc b/src/engine/engine_rigid_cache.cc
+new file mode 100644
+--- /dev/null
++++ b/src/engine/engine_rigid_cache.cc
+@@ -0,0 +1,306 @@
++// Cache only the geometry of explicitly enabled rigid, uninterpolated 2D flexes.
++// Exact input comparisons and output restoration also handle reset/copy/rewind.
++// Native rod dynamics, collision detection and constraint solving are untouched.
++#include "engine/engine_rigid_cache.h"
++#include "engine/engine_core_util.h"
++#include <array>
++#include <mujoco/mjmacro.h>
++#include <cmath>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++struct Key {
++  std::array<mjtSize, 10> index;
++  std::array<mjtNum, 13> pose_radius;
++};
++struct FlexCache {
++  bool seen = false, valid = false, capture = false;
++  Key last{}, key{};
++  std::vector<int> bodies, elements, nodes, children;
++  std::vector<mjtNum> vertices, world, aabb, bvh;
++};
++
++struct RodCache {
++  std::vector<unsigned char> key;
++  std::vector<mjiRodTerm> terms;
++};
++// A lease keeps returned immutable terms alive if another thread publishes a
++// different input key. No mjModel/mjData pointers are dereferenced from the lease.
++thread_local std::shared_ptr<RodCache> rod_lease;
++struct RodMapCache {
++  std::vector<unsigned char> key;
++  std::vector<int> rowadr, dofs;
++  std::vector<mjtNum> columns;
++  mjiRodMap view{};
++};
++thread_local std::shared_ptr<RodMapCache> rod_map_lease;
++template <typename T>
++void appendKey(std::vector<unsigned char>& key, const T* data, size_t count) {
++  if (!count) return;
++  size_t old = key.size();
++  key.resize(old + count*sizeof(T));
++  std::memcpy(key.data()+old, data, count*sizeof(T));
++}
++
++struct DataCache {
++  explicit DataCache(const mjModel* model) : model(model), flex(model->nflex) {}
++  const mjModel* model;
++  bool rod_enabled = true;
++  unsigned long long rod_hits=0, rod_misses=0;
++  std::unordered_map<int, std::shared_ptr<RodCache>> rods;
++  std::unordered_map<int, std::shared_ptr<RodMapCache>> rod_maps;
++  std::mutex mutex;
++  std::vector<FlexCache> flex;
++  unsigned long long hits = 0, misses = 0, captures = 0;
++};
++std::mutex registry_mutex;
++std::unordered_map<const mjData*, std::shared_ptr<DataCache>> registry;
++
++std::shared_ptr<DataCache> lookup(const mjData* d) {
++  std::lock_guard<std::mutex> lock(registry_mutex);
++  auto it = registry.find(d);
++  return it == registry.end() ? nullptr : it->second;
++}
++bool sameKey(const Key& a, const Key& b) {
++  return a.index == b.index &&
++      !std::memcmp(a.pose_radius.data(), b.pose_radius.data(), sizeof(a.pose_radius));
++}
++template <typename T>
++bool equal(const std::vector<T>& a, const T* p, size_t n) {
++  return a.size() == n && !std::memcmp(a.data(), p, n*sizeof(T));
++}
++template <typename T>
++void save(std::vector<T>& a, const T* p, size_t n) { a.assign(p, p+n); }
++
++bool keyFor(const mjModel* m, const mjData* d, int f, Key& k) {
++  // No approximations for deformation, interpolation, midphase toggles or rods.
++  if (!m->flex_rigid[f] || m->flex_dim[f] != 2 || m->flex_interp[f] ||
++      (m->opt.disableflags & mjDSBL_MIDPHASE) || m->flex_vertnum[f] < 3 ||
++      m->flex_bvhadr[f] < m->nbvhstatic || m->flex_bvhnum[f] <= 0) return false;
++  int v = m->flex_vertadr[f], n = m->flex_vertnum[f];
++  int body = m->flex_vertbodyid[v];
++  for (int i = 1; i < n; ++i) {
++    if (m->flex_vertbodyid[v+i] != body) return false;
++  }
++  k.index = {v, n, m->flex_elemadr[f], m->flex_elemnum[f], m->flex_elemdataadr[f],
++             m->flex_bvhadr[f], m->flex_bvhnum[f], m->nbvhstatic,
++             m->flex_centered[f], body};
++  std::memcpy(k.pose_radius.data(), d->xpos+3*body, 3*sizeof(mjtNum));
++  std::memcpy(k.pose_radius.data()+3, d->xmat+9*body, 9*sizeof(mjtNum));
++  k.pose_radius[12] = m->flex_radius[f];
++  for (mjtNum value : k.pose_radius) if (!std::isfinite(value)) return false;
++  return true;
++}
++bool inputsEqual(const FlexCache& c, const mjModel* m, const Key& k) {
++  const auto& i = k.index;
++  return sameKey(c.key, k) &&
++      equal(c.vertices, m->flex_vert+3*i[0], 3*i[1]) &&
++      equal(c.bodies, m->flex_vertbodyid+i[0], i[1]) &&
++      equal(c.elements, m->flex_elem+i[4], 3*i[3]) &&
++      equal(c.nodes, m->bvh_nodeid+i[5], i[6]) &&
++      equal(c.children, m->bvh_child+2*i[5], 2*i[6]);
++}
++}  // namespace
++
++extern "C" int mj_setRigidFlexCache(const mjModel* m, mjData* d, int enabled) {
++  if (!m || !d) return 0;
++  try {
++    std::lock_guard<std::mutex> lock(registry_mutex);
++    if (enabled) registry[d] = std::make_shared<DataCache>(m);
++    else registry.erase(d);
++    return 1;
++  } catch (...) { return 0; }
++}
++extern "C" int mj_getRigidFlexCacheStats(const mjData* d, unsigned long long out[3]) {
++  auto cache = lookup(d);
++  if (!cache || !out) return 0;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  out[0] = cache->hits; out[1] = cache->misses; out[2] = cache->captures;
++  return 1;
++}
++extern "C" void mji_removeRigidFlexCacheData(const mjData* d) {
++  std::lock_guard<std::mutex> lock(registry_mutex);
++  registry.erase(d);
++}
++extern "C" void mji_removeRigidFlexCacheModel(const mjModel* m) {
++  std::lock_guard<std::mutex> lock(registry_mutex);
++  for (auto it = registry.begin(); it != registry.end();) {
++    if (it->second->model == m) it = registry.erase(it);
++    else ++it;
++  }
++}
++extern "C" int mji_restoreRigidFlexCache(const mjModel* m, mjData* d, int f) {
++  auto cache = lookup(d);
++  if (!cache || cache->model != m || f >= static_cast<int>(cache->flex.size())) return 0;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  auto& c = cache->flex[f];
++  Key k;
++  c.capture = false;
++  if (!keyFor(m, d, f, k)) { c.seen = false; return 0; }
++  if (c.valid && inputsEqual(c, m, k)) {
++    const auto& i = k.index;
++    // Copy the exact saved values, so resets or mutations of mjData outputs
++    // cannot leave stale/zero geometry. No assumption about simulation time.
++    std::memcpy(d->flexvert_xpos+3*i[0], c.world.data(), c.world.size()*sizeof(mjtNum));
++    std::memcpy(d->flexelem_aabb+6*i[2], c.aabb.data(), c.aabb.size()*sizeof(mjtNum));
++    std::memcpy(d->bvh_aabb_dyn+6*(i[5]-i[7]), c.bvh.data(), c.bvh.size()*sizeof(mjtNum));
++    ++cache->hits;
++    c.last = k; c.seen = true;
++    return 1;
++  }
++  ++cache->misses;
++  // Do not snapshot megabytes on every moving/breathing step. Capture only
++  // after two calls have the exact same rigid pose and geometry layout.
++  c.capture = c.seen && sameKey(c.last, k);
++  c.last = k; c.seen = true;
++  return 0;
++}
++extern "C" void mji_saveRigidFlexCache(const mjModel* m, mjData* d, int f) {
++  auto cache = lookup(d);
++  if (!cache || cache->model != m || f >= static_cast<int>(cache->flex.size())) return;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  auto& c = cache->flex[f];
++  if (!c.capture) return;
++  c.capture = false;
++  c.valid = false;
++  Key k;
++  if (!keyFor(m, d, f, k)) return;
++  try {
++    const auto& i = k.index;
++    save(c.vertices, m->flex_vert+3*i[0], 3*i[1]);
++    save(c.bodies, m->flex_vertbodyid+i[0], i[1]);
++    save(c.elements, m->flex_elem+i[4], 3*i[3]);
++    save(c.nodes, m->bvh_nodeid+i[5], i[6]);
++    save(c.children, m->bvh_child+2*i[5], 2*i[6]);
++    save(c.world, d->flexvert_xpos+3*i[0], 3*i[1]);
++    save(c.aabb, d->flexelem_aabb+6*i[2], 6*i[3]);
++    save(c.bvh, d->bvh_aabb_dyn+6*(i[5]-i[7]), 6*i[6]);
++    c.key = k; c.valid = true;
++    ++cache->captures;
++  } catch (...) { c.valid = false; }  // Allocation failure falls back to native work.
++}
++
++
++extern "C" int mj_setExactRodCache(mjData* d, int enabled) {
++  auto cache = lookup(d);
++  if (!cache) return 0;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  cache->rod_enabled = enabled != 0;
++  cache->rods.clear();
++  cache->rod_maps.clear();
++  return 1;
++}
++extern "C" int mj_getExactRodCacheStats(const mjData* d, unsigned long long out[2]) {
++  auto cache = lookup(d);
++  if (!cache || !out) return 0;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  out[0] = cache->rod_hits; out[1] = cache->rod_misses;
++  return 1;
++}
++extern "C" const mjiRodTerm* mji_exactRodTerms(const mjModel* m, mjData* d, int f,
++                                              mjtNum s1, mjtNum s2, mjiRodBuild build) {
++  auto cache = lookup(d);
++  if (!cache || cache->model != m || f < 0 || f >= m->nflex ||
++      m->flex_dim[f] != 1 || m->flex_interp[f] || m->flex_bendingadr[f] < 0) return nullptr;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  if (!cache->rod_enabled) return nullptr;
++  try {
++    int va = m->flex_vertadr[f], nv = m->flex_vertnum[f];
++    int ba = m->flex_bendingadr[f], nh = (int)m->flex_bending[ba];
++    if (nh <= 0 || nh > 4096) return nullptr;
++    // All inputs read by rodChainWeights, rodHingeWeight, and rodHingeTorsionRow.
++    // Compare actual arrays, never a time/qpos-only generation. This handles
++    // restoration, direct material/history edits and copied mjData exactly.
++    thread_local std::vector<unsigned char> key;
++    key.clear();
++    int layout[] = {f,va,nv,ba,nh,m->flex_plasticadr[f],(int)m->nq,
++                    (int)m->nbody,(int)m->njnt,(int)m->nplastic};
++    appendKey(key,layout,sizeof(layout)/sizeof(layout[0]));
++    appendKey(key,&s1,1); appendKey(key,&s2,1);
++    appendKey(key,m->flex_damping+f,1);
++    appendKey(key,m->flex_bending+ba,1+mjROD_HINGE_SIZE*nh);
++    appendKey(key,m->flex_vertbodyid+va,nv);
++    appendKey(key,m->flex_vert+3*va,3*nv);
++    appendKey(key,m->body_parentid,m->nbody);
++    appendKey(key,m->body_pos,3*m->nbody);
++    appendKey(key,m->body_quat,4*m->nbody);
++    appendKey(key,m->jnt_qposadr,m->njnt);
++    appendKey(key,m->qpos0,m->nq);
++    appendKey(key,d->qpos,m->nq);
++    appendKey(key,d->xmat,9*m->nbody);
++    appendKey(key,d->plastic,m->nplastic);
++    appendKey(key,d->flexvert_xpos+3*va,3*nv);
++    auto& slot = cache->rods[f];
++    if (slot && slot->key == key) {
++      ++cache->rod_hits;
++    } else {
++      auto next = std::make_shared<RodCache>();
++      next->key = key;
++      next->terms.resize(nh);
++      build(m,d,f,s1,s2,next->terms.data());
++      slot = std::move(next);
++      ++cache->rod_misses;
++    }
++    rod_lease = slot;
++    return rod_lease->terms.data();
++  } catch (const std::bad_alloc&) {
++    return nullptr;  // Allocation failure retains the unmodified native path.
++  }
++}
++
++extern "C" const mjiRodMap* mji_exactRodMap(const mjModel* m, const mjData* d, int f,
++                                           mjiRodMapBuild build) {
++  auto cache = lookup(d);
++  if (!cache || cache->model != m || f < 0 || f >= m->nflex ||
++      m->flex_dim[f] != 1 || m->flex_interp[f]) return nullptr;
++  std::lock_guard<std::mutex> lock(cache->mutex);
++  if (!cache->rod_enabled) return nullptr;
++  try {
++    int va = m->flex_vertadr[f], n = m->flex_vertnum[f];
++    if (n <= 0 || m->nv <= 0 || (size_t)n*m->nv > 1000000) return nullptr;
++    thread_local std::vector<unsigned char> key;
++    key.clear();
++    int layout[] = {f,va,n,(int)m->nbody,(int)m->nv};
++    appendKey(key,layout,sizeof(layout)/sizeof(layout[0]));
++    appendKey(key,m->flex_vertbodyid+va,n);
++    appendKey(key,m->body_weldid,m->nbody);
++    appendKey(key,m->body_dofnum,m->nbody);
++    appendKey(key,m->body_dofadr,m->nbody);
++    appendKey(key,m->body_simple,m->nbody);
++    appendKey(key,m->body_rootid,m->nbody);
++    appendKey(key,m->dof_parentid,m->nv);
++    appendKey(key,d->cdof,6*m->nv);
++    appendKey(key,d->subtree_com,3*m->nbody);
++    appendKey(key,d->flexvert_xpos+3*va,3*n);
++    auto& slot = cache->rod_maps[f];
++    if (!slot || slot->key != key) {
++      auto next = std::make_shared<RodMapCache>();
++      next->key = key;
++      next->rowadr.resize(n+1);
++      size_t count = 0;
++      for (int v=0; v<n; v++) {
++        int body = m->body_weldid[m->flex_vertbodyid[va+v]];
++        if (!m->body_dofnum[body]) continue;
++        if (m->body_simple[body] == 2) {
++          count += m->body_dofnum[body];
++        } else {
++          for (int j=m->body_dofadr[body]+m->body_dofnum[body]-1;
++               j>=0; j=m->dof_parentid[j]) count++;
++        }
++      }
++      next->dofs.resize(count);
++      next->columns.resize(3*count);
++      build(m,d,f,next->rowadr.data(),next->dofs.data(),next->columns.data());
++      next->view = {next->rowadr.data(),next->dofs.data(),next->columns.data()};
++      slot = std::move(next);
++    }
++    rod_map_lease = slot;
++    return &rod_map_lease->view;
++  } catch (const std::bad_alloc&) {
++    return nullptr;
++  }
++}
+diff --git a/src/engine/engine_rigid_cache.h b/src/engine/engine_rigid_cache.h
+new file mode 100644
+--- /dev/null
++++ b/src/engine/engine_rigid_cache.h
+@@ -0,0 +1,40 @@
++// Optional application-local optimization; no mjModel/mjData ABI changes.
++#ifndef MUJOCO_SRC_ENGINE_ENGINE_RIGID_CACHE_H_
++#define MUJOCO_SRC_ENGINE_ENGINE_RIGID_CACHE_H_
++#include <mujoco/mjdata.h>
++#include <mujoco/mjmodel.h>
++#include <mujoco/mjexport.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++MJAPI int mj_setRigidFlexCache(const mjModel* m, mjData* d, int enabled);
++MJAPI int mj_getRigidFlexCacheStats(const mjData* d, unsigned long long out[3]);
++
++// Exact input-keyed rod coefficients; callers retain the original arithmetic.
++typedef struct {
++  int valid, v[4], n;
++  mjtNum J[48], W[16], psi[9], wt;
++} mjiRodTerm;
++typedef void (*mjiRodBuild)(const mjModel*, mjData*, int, mjtNum, mjtNum, mjiRodTerm*);
++const mjiRodTerm* mji_exactRodTerms(const mjModel* m, mjData* d, int f,
++                                  mjtNum s1, mjtNum s2, mjiRodBuild build);
++MJAPI int mj_setExactRodCache(mjData* d, int enabled);
++MJAPI int mj_getExactRodCacheStats(const mjData* d, unsigned long long out[2]);
++
++typedef struct {
++  const int* rowadr;
++  const int* dofs;
++  const mjtNum* columns;
++} mjiRodMap;
++typedef void (*mjiRodMapBuild)(const mjModel*, const mjData*, int, int*, int*, mjtNum*);
++const mjiRodMap* mji_exactRodMap(const mjModel* m, const mjData* d, int f,
++                                mjiRodMapBuild build);
++
++int mji_restoreRigidFlexCache(const mjModel* m, mjData* d, int f);
++void mji_saveRigidFlexCache(const mjModel* m, mjData* d, int f);
++void mji_removeRigidFlexCacheData(const mjData* d);
++void mji_removeRigidFlexCacheModel(const mjModel* m);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/engine/engine_rigid_parallel.c b/src/engine/engine_rigid_parallel.c
+new file mode 100644
+--- /dev/null
++++ b/src/engine/engine_rigid_parallel.c
+@@ -0,0 +1,113 @@
++#include "engine/engine_rigid_parallel.h"
++#include "engine/engine_thread.h"
++#include "engine/engine_inline.h"
++#include "engine/engine_util_blas.h"
++#include "engine/engine_util_misc.h"
++#include <mujoco/mjmacro.h>
++
++#define MAX_RIGID_TASKS 16
++typedef struct {
++  int f, stage, ntask, count;
++  int start[MAX_RIGID_TASKS], end[MAX_RIGID_TASKS];
++} RigidTasks;
++
++static void refitBox(const mjModel* m, mjData* d, int adr, int i) {
++  int c1 = m->bvh_child[2*(adr+i)], c2 = m->bvh_child[2*(adr+i)+1];
++  mjtNum* a = d->bvh_aabb_dyn+6*(adr-m->nbvhstatic+i);
++  const mjtNum* b = d->bvh_aabb_dyn+6*(adr-m->nbvhstatic+c1);
++  const mjtNum* c = d->bvh_aabb_dyn+6*(adr-m->nbvhstatic+c2);
++  mjtNum lo[3], hi[3];
++  for (int k=0; k<3; k++) {
++    lo[k] = mju_min(b[k]-b[k+3], c[k]-c[k+3]);
++    hi[k] = mju_max(b[k]+b[k+3], c[k]+c[k+3]);
++  }
++  for (int k=0; k<3; k++) {
++    a[k] = 0.5*(hi[k]+lo[k]);
++    a[k+3] = 0.5*(hi[k]-lo[k]);
++  }
++}
++
++static void rigidTask(const mjModel* m, mjData* d, void* arg, int thread, int task) {
++  RigidTasks* a = (RigidTasks*)arg;
++  int f = a->f;
++  int begin = a->count*task/a->ntask;
++  int end = a->count*(task+1)/a->ntask;
++  if (a->stage == 0) {
++    int vbase = m->flex_vertadr[f];
++    for (int j=begin; j<end; j++) {
++      int i = vbase+j;
++      if (m->flex_centered[f] ||
++          (m->flex_vert[3*i] == 0 && m->flex_vert[3*i+1] == 0 && m->flex_vert[3*i+2] == 0)) {
++        mji_copy3(d->flexvert_xpos+3*i, d->xpos+3*m->flex_vertbodyid[i]);
++      } else {
++        mji_mulMatVec3(d->flexvert_xpos+3*i, d->xmat+9*m->flex_vertbodyid[i], m->flex_vert+3*i);
++        mji_addTo3(d->flexvert_xpos+3*i, d->xpos+3*m->flex_vertbodyid[i]);
++      }
++    }
++  } else if (a->stage == 1) {
++    const mjtNum* vert = d->flexvert_xpos+3*m->flex_vertadr[f];
++    mjtNum pad = m->flex_radius[f];
++    for (int e=begin; e<end; e++) {
++      const int* edata = m->flex_elem+m->flex_elemdataadr[f]+3*e;
++      mjtNum lo[3], hi[3];
++      mji_copy3(lo,vert+3*edata[0]); mji_copy3(hi,vert+3*edata[0]);
++      for (int i=1; i<=2; i++) for (int k=0; k<3; k++) {
++        mjtNum v = vert[3*edata[i]+k];
++        lo[k] = mju_min(lo[k],v); hi[k] = mju_max(hi[k],v);
++      }
++      int base = m->flex_elemadr[f]+e;
++      for (int k=0; k<3; k++) {
++        d->flexelem_aabb[6*base+k] = 0.5*(hi[k]+lo[k]);
++        d->flexelem_aabb[6*base+k+3] = 0.5*(hi[k]-lo[k])+pad;
++      }
++    }
++  } else {
++    int adr = m->flex_bvhadr[f];
++    for (int i=a->end[task]-1; i>=a->start[task]; i--) {
++      int node = m->bvh_nodeid[adr+i];
++      if (node >= 0) {
++        mji_copy6(d->bvh_aabb_dyn+6*(adr+i-m->nbvhstatic),
++                  d->flexelem_aabb+6*(m->flex_elemadr[f]+node));
++      } else {
++        refitBox(m,d,adr,i);
++      }
++    }
++  }
++}
++
++int mji_rigidFlexGeometry(const mjModel* m, mjData* d, int f, int stage) {
++  int threads = mju_numThread(d);
++  if (threads<2 || !m->flex_rigid[f] || m->flex_dim[f]!=2 || m->flex_interp[f] ||
++      m->flex_vertnum[f]<4096) return 0;
++  RigidTasks a = {0};
++  a.f = f; a.stage = stage;
++  a.ntask = mjMIN(MAX_RIGID_TASKS,2*threads);
++  if (stage<2) {
++    a.count = stage==0 ? m->flex_vertnum[f] : m->flex_elemnum[f];
++    mju_dispatch(m,d,rigidTask,&a,a.ntask);
++    return 1;
++  }
++  int adr = m->flex_bvhadr[f], count = m->flex_bvhnum[f];
++  if (adr<0 || count<2) return 0;
++  int top[MAX_RIGID_TASKS], ntop=0, spans=1;
++  a.start[0]=0; a.end[0]=count;
++  while (spans<a.ntask) {
++    int largest=-1, length=1;
++    for (int i=0; i<spans; i++) if (a.end[i]-a.start[i]>length) {
++      largest=i; length=a.end[i]-a.start[i];
++    }
++    if (largest<0) break;
++    int root=a.start[largest], stop=a.end[largest];
++    int left=m->bvh_child[2*(adr+root)], right=m->bvh_child[2*(adr+root)+1];
++    // The compiled preorder tree gives disjoint subtrees. Fall back if a
++    // custom model violates that layout; never run overlapping writes.
++    if (m->bvh_nodeid[adr+root]>=0 || left!=root+1 || right<=left || right>=stop) return 0;
++    top[ntop++]=root;
++    a.start[largest]=left; a.end[largest]=right;
++    a.start[spans]=right; a.end[spans]=stop; spans++;
++  }
++  a.count=count;
++  mju_dispatch(m,d,rigidTask,&a,spans);  // leaves and parents, each subtree in reverse order
++  for (int i=ntop-1; i>=0; i--) refitBox(m,d,adr,top[i]);
++  return 1;
++}
+diff --git a/src/engine/engine_rigid_parallel.h b/src/engine/engine_rigid_parallel.h
+new file mode 100644
+--- /dev/null
++++ b/src/engine/engine_rigid_parallel.h
+@@ -0,0 +1,7 @@
++#ifndef MUJOCO_SRC_ENGINE_ENGINE_RIGID_PARALLEL_H_
++#define MUJOCO_SRC_ENGINE_ENGINE_RIGID_PARALLEL_H_
++#include <mujoco/mjdata.h>
++#include <mujoco/mjmodel.h>
++// Exact arithmetic in disjoint vertex/triangle/BVH subtrees. 0 means fallback.
++int mji_rigidFlexGeometry(const mjModel* m, mjData* d, int flex, int stage);
++#endif

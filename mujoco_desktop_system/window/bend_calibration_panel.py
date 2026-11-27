@@ -32,42 +32,64 @@ class BendCalibrationPanel(QtWidgets.QWidget):
         self.process.finished.connect(self._finished)
         self.process.errorOccurred.connect(self._process_error)
         self.pulse=QtCore.QTimer(self);self.pulse.setInterval(500);self.pulse.timeout.connect(self._heartbeat)
+        from workbench_i18n import get_preferences, tr
+        from workbench_style import get_theme_tokens
         host.installEventFilter(self)
-        layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(20,20,20,20);layout.setSpacing(10)
-        title=QtWidgets.QLabel('弯曲校准');title.setStyleSheet('font-size:22px;font-weight:600;');layout.addWidget(title)
-        subtitle=QtWidgets.QLabel('选择精度，一键完成采集、校准与复测')
-        subtitle.setStyleSheet('color:#657586;');layout.addWidget(subtitle)
+        layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(10,10,12,12);layout.setSpacing(10)
+
+        # 5.1 精度档位与任务进度卡（与 v2 1:1 一致：右上角并排「仅弯曲回零」+「开始自动校准」）
+        top_card=QtWidgets.QFrame();top_card.setObjectName('glassCard')
+        top_v=QtWidgets.QVBoxLayout(top_card);top_v.setContentsMargins(14,11,14,11);top_v.setSpacing(9)
+        hdr=QtWidgets.QHBoxLayout();hdr.setSpacing(8)
+        hdr_txt=QtWidgets.QVBoxLayout();hdr_txt.setSpacing(2)
+        self.title_label=QtWidgets.QLabel(tr('bend_title'));self.title_label.setObjectName('sectionTitle');hdr_txt.addWidget(self.title_label)
+        self.subtitle_label=QtWidgets.QLabel(tr('bend_subtitle'));self.subtitle_label.setObjectName('parameterHint');hdr_txt.addWidget(self.subtitle_label)
+        hdr.addLayout(hdr_txt,1)
+        self.return_button=QtWidgets.QPushButton(tr('bend_return'))
+        self.return_button.clicked.connect(lambda:self.start_stage('return'))
+        hdr.addWidget(self.return_button,0,QtCore.Qt.AlignVCenter)
+        self.main_button=QtWidgets.QPushButton(tr('bend_start'))
+        self.main_button.setMinimumHeight(34);self.main_button.setMinimumWidth(134)
+        self.main_button.clicked.connect(self.toggle_calibration);hdr.addWidget(self.main_button,0,QtCore.Qt.AlignVCenter)
+        top_v.addLayout(hdr)
+
         self.mode_group=QtWidgets.QButtonGroup(self);self.mode_buttons={}
-        modes=QtWidgets.QHBoxLayout();modes.setSpacing(8);layout.addLayout(modes)
-        for count,name in ((4,'快速'),(8,'标准'),(16,'精细')):
-            button=QtWidgets.QPushButton(f'{count} 方向 · {name}\n每段 {360/count:g}° 间隔')
-            button.setCheckable(True);button.setMinimumHeight(66)
-            button.setStyleSheet('QPushButton{background:#f4f7fb;color:#53677d;border:1px solid #dfe7ef;border-radius:8px;padding:8px 4px;} QPushButton:checked{background:#eaf3ff;color:#176bba;border:2px solid #478bd7;font-weight:600;} QPushButton:disabled{color:#94a3b4;}')
+        modes=QtWidgets.QHBoxLayout();modes.setSpacing(8);top_v.addLayout(modes)
+        for count,name,poses in ((4,'快速',25),(8,'标准',41),(16,'精细',73)):
+            button=QtWidgets.QPushButton(f'{count} 方向 · {name}\n{360/count:g}° · {poses} 姿态')
+            button.setCheckable(True);button.setMinimumHeight(52)
             self.mode_group.addButton(button,count);self.mode_buttons[count]=button;modes.addWidget(button)
             button.clicked.connect(lambda checked,n=count:self._mode_changed(n))
         self.mode_buttons[8].setChecked(True)
-        self.mode_hint=QtWidgets.QLabel();self.mode_hint.setStyleSheet('color:#728397;font-size:11px;');self.mode_hint.setWordWrap(True);layout.addWidget(self.mode_hint)
-        instruction=QtWidgets.QLabel('请将两段置于自由空间。点击后实机会弯曲，导轨保持不动。')
-        instruction.setWordWrap(True);layout.addWidget(instruction)
-        self.main_button=QtWidgets.QPushButton('开始自动校准')
-        self.main_button.setMinimumHeight(46)
-        self.main_button.clicked.connect(self.toggle_calibration);layout.addWidget(self.main_button)
-        self.status=QtWidgets.QLabel('就绪');self.status.setWordWrap(True);layout.addWidget(self.status)
-        self.progress=QtWidgets.QProgressBar();self.progress.setRange(0,41);self.progress.setValue(0);self.progress.hide();layout.addWidget(self.progress)
-        self.summary=QtWidgets.QLabel('');self.summary.setWordWrap(True);self.summary.hide();layout.addWidget(self.summary)
-        self.coverage=DirectionCoverage();layout.addWidget(self.coverage)
-        metrics=QtWidgets.QHBoxLayout();metrics.setSpacing(8);layout.addLayout(metrics)
-        self.metric_values=[]
-        for caption in ('基准 RMS','当前 RMS','误差改善'):
-            card=QtWidgets.QFrame();card.setStyleSheet('QFrame{background:#f4f7fb;border-radius:8px;}')
-            inner=QtWidgets.QVBoxLayout(card);inner.setContentsMargins(12,7,12,7);inner.setSpacing(2)
-            name=QtWidgets.QLabel(caption);name.setStyleSheet('color:#728397;font-size:11px;');inner.addWidget(name)
-            value=QtWidgets.QLabel('—');value.setStyleSheet('color:#23364a;font-size:20px;font-weight:600;');inner.addWidget(value)
-            self.metric_values.append(value);metrics.addWidget(card)
+        self.mode_hint=QtWidgets.QLabel();self.mode_hint.setObjectName('parameterHint');self.mode_hint.setWordWrap(True);top_v.addWidget(self.mode_hint)
+        self.instruction_label=QtWidgets.QLabel(tr('bend_instruction'))
+        self.instruction_label.setObjectName('quietStatus');self.instruction_label.setWordWrap(True);top_v.addWidget(self.instruction_label)
+        self.status=QtWidgets.QLabel('就绪');self.status.setObjectName('fieldLabel');self.status.setWordWrap(True);top_v.addWidget(self.status)
+        self.progress=QtWidgets.QProgressBar();self.progress.setRange(0,41);self.progress.setValue(0);self.progress.hide();top_v.addWidget(self.progress)
+        self.summary=QtWidgets.QLabel('');self.summary.setWordWrap(True);self.summary.hide();top_v.addWidget(self.summary)
+        layout.addWidget(top_card)
+
+        # 5.2 方向覆盖极坐标 (8/12) + 3 枚纵向清晰边界 KPI (4/12) —— 完全匹配 v2！
+        mid_row=QtWidgets.QHBoxLayout();mid_row.setSpacing(10)
+        self.coverage=DirectionCoverage();mid_row.addWidget(self.coverage,8)
+        metrics_col=QtWidgets.QVBoxLayout();metrics_col.setSpacing(8)
+        self.metric_cards=[];self.metric_names=[];self.metric_values=[]
+        for idx,key in enumerate(('bend_metric_base','bend_metric_curr','bend_metric_gain')):
+            card=QtWidgets.QFrame();card.setObjectName('toolbarCard')
+            card.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Expanding)
+            inner=QtWidgets.QHBoxLayout(card);inner.setContentsMargins(12,8,12,8);inner.setSpacing(6)
+            name=QtWidgets.QLabel(tr(key));name.setObjectName('fieldLabel');name.setProperty('i18nKey',key);inner.addWidget(name)
+            inner.addStretch(1)
+            value=QtWidgets.QLabel('—');value.setStyleSheet('font-family:Consolas,"Microsoft YaHei UI";font-size:20px;font-weight:700;');inner.addWidget(value)
+            self.metric_cards.append(card);self.metric_names.append(name);self.metric_values.append(value);metrics_col.addWidget(card,1)
+        mid_row.addLayout(metrics_col,4)
+        layout.addLayout(mid_row)
+
         self.error_chart=ErrorComparison();layout.addWidget(self.error_chart)
-        self.settings_toggle,self.settings_box,settings_layout=self._fold(layout,'设置')
+        self.settings_toggle,self.settings_box,settings_layout=self._fold(layout,tr('bend_settings'))
         form=QtWidgets.QFormLayout();settings_layout.addLayout(form)
-        self.endpoint=QtWidgets.QLineEdit('192.168.0.250');self.port=QtWidgets.QLineEdit('COM6')
+        self.endpoint=QtWidgets.QLineEdit(get_preferences().data.get('default_trio_ip','192.168.0.250'))
+        self.port=QtWidgets.QLineEdit(get_preferences().data.get('default_ndi_port','COM6'))
         self.camera=QtWidgets.QSpinBox();self.camera.setRange(0,20);self.camera.setValue(1)
         self.amplitude=QtWidgets.QDoubleSpinBox();self.amplitude.setRange(.02,.15);self.amplitude.setDecimals(3);self.amplitude.setSingleStep(.01);self.amplitude.setValue(.08)
         self.target=QtWidgets.QDoubleSpinBox();self.target.setRange(.1,10.);self.target.setSuffix(' °');self.target.setValue(3.)
@@ -75,22 +97,21 @@ class BendCalibrationPanel(QtWidgets.QWidget):
         self.target.valueChanged.connect(self._update_charts)
         for label,widget in [('控制器',self.endpoint),('NDI 串口',self.port),('内窥镜编号',self.camera),
                              ('弯曲幅度',self.amplitude),('目标误差 RMS',self.target),('最多迭代轮次',self.max_rounds)]:form.addRow(label,widget)
-        self.details_toggle,self.details_box,details_layout=self._fold(layout,'详细结果与历史')
+        self.details_toggle,self.details_box,details_layout=self._fold(layout,tr('bend_details'))
         row=QtWidgets.QHBoxLayout();details_layout.addLayout(row)
-        self.open_button=self._button(row,'历史记录',self.open_experiment)
-        self.folder_button=self._button(row,'数据目录',self.open_directory)
-        self.return_button=self._button(row,'仅弯曲回零',lambda:self.start_stage('return'))
+        self.open_button=self._button(row,tr('bend_history'),self.open_experiment)
+        self.folder_button=self._button(row,tr('bend_folder'),self.open_directory)
         self.session_label=QtWidgets.QLabel('');self.session_label.setWordWrap(True);details_layout.addWidget(self.session_label)
         self.details_summary=QtWidgets.QLabel('尚无结果');self.details_summary.setWordWrap(True);details_layout.addWidget(self.details_summary)
         self.table=QtWidgets.QTableWidget(0,6)
         self.table.setHorizontalHeaderLabels(['方向','仿真 °','基准 °','验证 °','复测 °','误差 °'])
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
-        self.table.verticalHeader().hide();self.table.setMinimumHeight(320);details_layout.addWidget(self.table)
+        self.table.verticalHeader().hide();self.table.setMinimumHeight(300);details_layout.addWidget(self.table)
         note=QtWidgets.QLabel('评价自由空间末端弯曲幅度；全形态与管腔接触需另行验证。NDI 10 为末端，11 为随动探头。\n中止后保持停止位置，可单独回零。未通过复测的配置不会应用。')
-        note.setWordWrap(True);details_layout.addWidget(note)
+        note.setObjectName('parameterHint');note.setWordWrap(True);details_layout.addWidget(note)
         self.log=QtWidgets.QPlainTextEdit();self.log.setReadOnly(True);self.log.setMaximumBlockCount(500);self.log.setMaximumHeight(120);details_layout.addWidget(self.log)
-        layout.addStretch();self._update_mode_hint();self.refresh()
+        layout.addStretch();self._update_mode_hint();self.apply_theme(get_preferences().theme);self.refresh()
 
     @property
     def direction_count(self):return self.mode_group.checkedId()
@@ -112,6 +133,9 @@ class BendCalibrationPanel(QtWidgets.QWidget):
         self.details_summary.setText('尚无结果');self.status.setText('就绪');self.refresh()
 
     def _update_charts(self,*args,caption=None):
+        from workbench_style import get_ui_scale
+        s = get_ui_scale()
+        v_px = max(18, int(round(20 * s)))
         if caption is None:caption=self.error_chart.caption if self.latest_report else '等待复测'
         self.error_chart.set_reports(self.direction_count,self.baseline_report,self.latest_report,self.target.value(),caption)
         key='all_single_section_directions'
@@ -121,7 +145,7 @@ class BendCalibrationPanel(QtWidgets.QWidget):
         self.metric_values[1].setText(f'{after:.2f}°' if after is not None else '—')
         change=100*(before-after)/before if before is not None and before>1e-9 and after is not None else None
         self.metric_values[2].setText(f'{change:+.1f}%' if change is not None else '—')
-        self.metric_values[2].setStyleSheet('font-size:20px;font-weight:600;color:'+('#b54708' if change is not None and change<0 else '#0e927e')+';')
+        self.metric_values[2].setStyleSheet(f'font-family:Consolas,"Microsoft YaHei UI";font-size:{v_px}px;font-weight:700;color:'+('#b54708' if change is not None and change<0 else '#059669')+';')
 
     def _fold(self, layout, title):
         toggle=QtWidgets.QToolButton();toggle.setText(title);toggle.setCheckable(True)
@@ -293,12 +317,79 @@ class BendCalibrationPanel(QtWidgets.QWidget):
                 if j==5:item.setForeground(QtGui.QColor('#13795b' if value<=session['settings']['target_rms_deg'] else '#b54708'))
                 self.table.setItem(i,j,item)
 
+    def apply_theme(self, theme: str):
+        from workbench_style import get_theme_tokens, get_ui_scale
+        t = get_theme_tokens(theme)
+        s = get_ui_scale()
+        v_px = max(18, int(round(20 * s)))
+        mode_qss = (
+            f"QPushButton{{background:{t['well']};color:{t['text_2']};border:1px solid {t['border']};"
+            f"border-radius:{max(7, int(round(8 * s)))}px;padding:{max(5, int(round(6 * s)))}px 4px;font-weight:600;}}"
+            f"QPushButton:hover,QPushButton:focus{{background:{t['surface']};border-color:{t['accent']};color:{t['text']};}}"
+            f"QPushButton:checked{{background:{t['accent_soft']};color:{t['accent']};border:2px solid {t['accent']};font-weight:700;}}"
+            f"QPushButton:disabled{{color:{t['text_3']};}}"
+        )
+        for btn in self.mode_buttons.values():
+            btn.setMinimumHeight(max(48, int(round(52 * s))))
+            btn.setStyleSheet(mode_qss)
+        if len(self.metric_cards) >= 3:
+            self.metric_values[0].setStyleSheet(
+                f"font-family:Consolas,'Microsoft YaHei UI';font-size:{v_px}px;font-weight:700;color:{t['text']};"
+            )
+            self.metric_values[1].setStyleSheet(
+                f"font-family:Consolas,'Microsoft YaHei UI';font-size:{v_px}px;font-weight:700;color:{t['accent']};"
+            )
+            self.metric_cards[2].setStyleSheet(
+                f"QFrame#toolbarCard{{background:{t['ok_soft']};border:1px solid {t['ok_line']};border-radius:{max(8, int(round(9 * s)))}px;}}"
+            )
+            self.metric_names[2].setStyleSheet(f"color:{t['ok']};font-weight:700;")
+            self.metric_values[2].setStyleSheet(
+                f"font-family:Consolas,'Microsoft YaHei UI';font-size:{v_px}px;font-weight:700;color:{t['ok']};"
+            )
+        self.coverage.update()
+        self.error_chart.update()
+        self.refresh()
+
+    def apply_scale(self, scale: float):
+        from workbench_i18n import get_preferences
+        s = max(0.90, min(1.60, float(scale)))
+        self.coverage.apply_scale(s)
+        self.error_chart.apply_scale(s)
+        self.table.verticalHeader().setDefaultSectionSize(max(30, int(round(34 * s))))
+        self.apply_theme(get_preferences().theme)
+
+    def apply_language(self):
+        from workbench_i18n import tr
+        self.title_label.setText(tr('bend_title'))
+        self.subtitle_label.setText(tr('bend_subtitle'))
+        self.instruction_label.setText(tr('bend_instruction'))
+        for lbl in self.metric_names:
+            lbl.setText(tr(lbl.property('i18nKey')))
+        self.settings_toggle.setText(tr('bend_settings'))
+        self.details_toggle.setText(tr('bend_details'))
+        self.open_button.setText(tr('bend_history'))
+        self.folder_button.setText(tr('bend_folder'))
+        self.return_button.setText(tr('bend_return'))
+        self.coverage.update()
+        self.error_chart.update()
+        self.refresh()
+
     def refresh(self):
+        from workbench_i18n import get_preferences, tr
+        from workbench_style import get_theme_tokens, get_ui_scale
+        t = get_theme_tokens(get_preferences().theme)
+        s = get_ui_scale()
         busy=self.busy
-        self.main_button.setText('正在停止…' if self.stopping else '停止校准' if busy else '开始自动校准')
+        self.main_button.setText(tr('bend_stopping') if self.stopping else tr('bend_stop') if busy else tr('bend_start'))
         self.main_button.setEnabled(not self.stopping)
-        color='#b42318' if busy else '#176bba'
-        self.main_button.setStyleSheet('QPushButton{font-size:16px;font-weight:600;color:white;background:'+color+';border-radius:6px;padding:10px;} QPushButton:disabled{background:#a7adb4;}')
+        self.main_button.setMinimumHeight(max(32, int(round(36 * s))))
+        self.main_button.setMinimumWidth(max(128, int(round(140 * s))))
+        color=t['err'] if busy else t['accent']
+        self.main_button.setStyleSheet(
+            f"QPushButton{{font-size:{max(13, int(round(14 * s)))}px;font-weight:700;color:white;background:{color};"
+            f"border:1px solid {color};border-radius:{max(6, int(round(7 * s)))}px;padding:{max(6, int(round(7 * s)))}px {max(14, int(round(16 * s)))}px;}}"
+            f"QPushButton:disabled{{background:{t['well']};color:{t['text_3']};border-color:{t['border']};}}"
+        )
         self.settings_box.setEnabled(not busy)
         for button in self.mode_buttons.values():button.setEnabled(not busy)
         self.open_button.setEnabled(not busy);self.return_button.setEnabled(not busy)

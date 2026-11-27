@@ -42,8 +42,8 @@ def robot_collision_geoms(model, chain):
         if model.geom_contype[g] == 0 and model.geom_conaffinity[g] == 0:
             continue
         if model.geom_type[g] not in (
-                mujoco.mjtGeom.mjGEOM_CAPSULE,
-                mujoco.mjtGeom.mjGEOM_CYLINDER):
+                int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+                int(mujoco.mjtGeom.mjGEOM_CYLINDER)):
             continue
         b = int(model.geom_bodyid[g])
         if b not in chain_pos:

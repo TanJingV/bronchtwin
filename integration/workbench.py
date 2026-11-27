@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import time
+import os
 from collections import OrderedDict
-from copy import deepcopy
 
 from .controls import SharedControls
 
@@ -33,6 +33,9 @@ def install(module):
             # The display mirror needs no MuJoCo renderer or native viewer.
             super().__init__(xml_path, scale_to_mm, open_viewer=False, headless=True)
             self._headless = bool(headless)
+            from .native_input import NativeInput
+            self._native_input = NativeInput(self)
+            self.physics_panel.embedded_ui = os.environ.get('BRONCHTWIN_NATIVE_CONTROLS', '1') != '0'
             if not headless:
                 self.physics_panel.win_name = 'Bronchtwin Control'
                 self.physics_panel._open_ui_window()
@@ -54,13 +57,17 @@ def install(module):
             now = time.monotonic()
             if session is not None:
                 for event in session.poll_inputs():
-                    self._keyboard.receive(event, now)
+                    previous = self._keyboard.ack
+                    if self._keyboard.receive(event, now) and self._keyboard.ack > previous:
+                        self._native_input.receive(event, now)
+                self._native_input.tick(now)
                 action = self._keyboard.apply(self.physics_panel, now)
                 if action == 'reset':
                     reset = self.initial_pose_reset_callback or self.set_robot_initial_pose
                     reset(self.robot_translation_mm.copy(), self.robot_rotation_rpy_deg.copy())
                 if not session.is_running and not self._blender_closed:
                     self._blender_closed = True
+                    self._native_input.clear()
                     self._keyboard.clear(self.physics_panel)
                     self.set_navigation_failure_hold(True)
                     self._runtime_notice = 'Blender 已关闭，运动保持。重新打开仿真后继续。'
@@ -73,12 +80,15 @@ def install(module):
                            self._keyboard.ack, self.viewer_recording_enabled)
                     if key != self._last_blender_publication and now-self._last_blender_publish_at >= 1./60.:
                         session.publish(keyboard_ack_seq=self._keyboard.ack)
+                        cached_state = dict(state)
+                        if isinstance(cached_state.get('contact_status'), dict):
+                            cached_state['contact_status'] = dict(cached_state['contact_status'])
                         self._render_state_cache[(session.session_id, session.frame)] = dict(
                             generation=snapshot['generation'], sim_time=float(self.data.time),
-                            frame=session.frame, state=deepcopy(state),
-                            keypoint_poses=deepcopy(self.get_keypoint_poses()),
-                            tools=deepcopy(self.get_tools_dict()),
-                            motor_command_values=deepcopy(self.get_motor_command_values()))
+                            frame=session.frame, state=cached_state,
+                            keypoint_poses=self.get_keypoint_poses(),
+                            tools=self.get_tools_dict(),
+                            motor_command_values=self.get_motor_command_values())
                         while len(self._render_state_cache) > 256:
                             self._render_state_cache.popitem(last=False)
                         self._last_blender_publication = key
@@ -114,6 +124,8 @@ def install(module):
             return self.latest_viewer_frame_bgr
 
         def set_robot_initial_pose(self, translation_mm, rotation_rpy_deg):
+            if hasattr(self, '_native_input'):
+                self._native_input.clear()
             panel = getattr(self, 'physics_panel', None)
             if panel is not None:
                 self._keyboard.clear(panel)

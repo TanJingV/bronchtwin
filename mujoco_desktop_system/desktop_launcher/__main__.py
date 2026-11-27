@@ -9,6 +9,12 @@ import runpy
 
 
 def main():
+    if os.name == 'nt':
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('BronchTwin.Workbench.App')
+        except Exception:
+            pass
     token = os.environ.pop('BRONCHOSCOPE_DESKTOP_SESSION', '')
     if token:
         print('BRONCHOSCOPE_DESKTOP_PID:' + token + ':' + str(os.getpid()), flush=True)

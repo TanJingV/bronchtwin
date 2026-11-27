@@ -1,4 +1,4 @@
-"""Run with Windows x64 Python 3.12; see setup.ps1 for a new installation."""
+"""Start the BronchTwin workbench with its platform-specific Python 3.12 runtime."""
 import sys
 
 sys.dont_write_bytecode = True

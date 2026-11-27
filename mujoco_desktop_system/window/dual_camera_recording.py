@@ -1,5 +1,7 @@
 import csv
 import os
+import queue
+import threading
 import time
 
 import cv2
@@ -7,6 +9,75 @@ import numpy as np
 
 
 COMPATIBLE_AVI_CODECS = ("MJPG", "XVID")
+
+
+class AsyncDiskQueue:
+    """Single-consumer FIFO background worker for lossless off-thread media and CSV I/O."""
+
+    def __init__(self, name: str = "disk-writer", maxsize: int = 256):
+        self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._closed = False
+        self.last_error = None
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def submit(self, fn, *args, **kwargs) -> bool:
+        if self._closed:
+            return False
+        self._queue.put((fn, args, kwargs))
+        return True
+
+    def _run(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            fn, args, kwargs = item
+            try:
+                fn(*args, **kwargs)
+            except Exception as exc:
+                err = str(exc)
+                if err != self.last_error:
+                    print(f">>> [Record:{self._thread.name}] Async write failed: {err}")
+                    self.last_error = err
+            finally:
+                self._queue.task_done()
+
+    def close(self, timeout=None):
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.put(None)
+        self._thread.join(timeout=timeout)
+
+
+class AsyncAviWriter:
+    """Drop-in non-blocking wrapper around cv2.VideoWriter with deterministic close drain."""
+
+    def __init__(self, writer, codec: str, name: str = "avi-writer", maxsize: int = 240):
+        self._writer = writer
+        self.codec = codec
+        self._released = False
+        self._disk_queue = AsyncDiskQueue(name=name, maxsize=maxsize)
+
+    def isOpened(self) -> bool:
+        return not self._released and self._writer is not None and self._writer.isOpened()
+
+    def write(self, frame):
+        if self._released or frame is None:
+            return
+        frame_copy = np.ascontiguousarray(frame).copy()
+        self._disk_queue.submit(self._writer.write, frame_copy)
+
+    def release(self):
+        if self._released:
+            return
+        self._released = True
+        self._disk_queue.close()
+        if self._writer is not None:
+            self._writer.release()
+            self._writer = None
 
 
 def open_compatible_avi_writer(path, fps, size):
@@ -28,6 +99,12 @@ def open_compatible_avi_writer(path, fps, size):
             return writer, codec
         writer.release()
     raise RuntimeError(f"Unable to open a compatible AVI writer: {path}")
+
+
+def open_async_avi_writer(path, fps, size, name="mask-avi-writer"):
+    """Open a compatible AVI writer backed by a background encoding/disk queue."""
+    writer, codec = open_compatible_avi_writer(path, fps, size)
+    return AsyncAviWriter(writer, codec, name=name), codec
 
 
 def inspect_video_file(path):
@@ -95,6 +172,35 @@ class DualCameraRecorder:
         )
         self._keypoint_file = None
         self._keypoint_writer = None
+        self._disk_queue = AsyncDiskQueue(name="dual-camera-recorder", maxsize=240)
+
+    @staticmethod
+    def _snapshot_frame(frame):
+        if frame is None:
+            return None
+        arr = np.asarray(frame)
+        if arr.size == 0 or arr.ndim not in (2, 3):
+            return None
+        if arr.ndim == 3 and arr.shape[2] not in (3, 4):
+            return None
+        if arr.shape[0] < 2 or arr.shape[1] < 2:
+            return None
+        return arr.copy()
+
+    @staticmethod
+    def _snapshot_keypoints(keypoint_poses):
+        if not keypoint_poses:
+            return None
+        snap = {}
+        for name, pose in keypoint_poses.items():
+            if pose is None:
+                snap[name] = None
+            else:
+                snap[name] = {
+                    "position_mm": np.asarray(pose["position_mm"], dtype=float).reshape(3).tolist(),
+                    "quaternion_xyzw": np.asarray(pose["quaternion_xyzw"], dtype=float).reshape(4).tolist(),
+                }
+        return snap
 
     @staticmethod
     def _prepare_bgr(frame):
@@ -136,7 +242,7 @@ class DualCameraRecorder:
         writer_attr,
         size_attr,
         path,
-        count_attr,
+        assigned_index,
     ):
         prepared = self._prepare_bgr(frame)
         if prepared is None:
@@ -150,10 +256,8 @@ class DualCameraRecorder:
             setattr(self, size_attr, size)
         if (prepared.shape[1], prepared.shape[0]) != size:
             prepared = cv2.resize(prepared, size, interpolation=cv2.INTER_AREA)
-        frame_index = int(getattr(self, count_attr))
         writer.write(prepared)
-        setattr(self, count_attr, frame_index + 1)
-        return frame_index
+        return assigned_index
 
     def _write_keypoint_poses(self, frame_index, elapsed_s, keypoint_poses):
         if not keypoint_poses:
@@ -196,21 +300,22 @@ class DualCameraRecorder:
             row.extend(position.tolist() + quaternion.tolist())
         self._keypoint_writer.writerow(row)
 
-    def write_pair(
+    def _write_pair_worker(
         self,
-        real_frame_bgr,
-        virtual_frame_bgr,
-        elapsed_s=None,
-        mujoco_frame_bgr=None,
-        control_frame_bgr=None,
-        keypoint_poses=None,
+        frame_index,
+        real_snap,
+        virtual_snap,
+        current_time,
+        mujoco_index,
+        mujoco_snap,
+        control_index,
+        control_snap,
+        keypoint_snap,
     ):
-        if self._closed:
-            return False
-        real_frame = self._prepare_bgr(real_frame_bgr)
-        virtual_frame = self._prepare_bgr(virtual_frame_bgr)
+        real_frame = self._prepare_bgr(real_snap)
+        virtual_frame = self._prepare_bgr(virtual_snap)
         if real_frame is None or virtual_frame is None:
-            return False
+            return
 
         if self.real_writer is None:
             self.real_size = (real_frame.shape[1], real_frame.shape[0])
@@ -227,28 +332,27 @@ class DualCameraRecorder:
         self.real_writer.write(real_frame)
         self.virtual_writer.write(virtual_frame)
         mujoco_frame_index = self._write_optional_frame(
-            mujoco_frame_bgr,
+            mujoco_snap,
             "mujoco_writer",
             "mujoco_size",
             self.mujoco_path,
-            "mujoco_frame_count",
+            mujoco_index,
         )
         control_frame_index = self._write_optional_frame(
-            control_frame_bgr,
+            control_snap,
             "control_writer",
             "control_size",
             self.control_path,
-            "control_frame_count",
+            control_index,
         )
-        current_time = time.time() if elapsed_s is None else float(elapsed_s)
         self._write_keypoint_poses(
-            self.frame_count,
+            frame_index,
             current_time,
-            keypoint_poses,
+            keypoint_snap,
         )
         self._manifest_writer.writerow(
             [
-                self.frame_count,
+                frame_index,
                 f"{current_time:.6f}",
                 self.real_size[0],
                 self.real_size[1],
@@ -262,17 +366,61 @@ class DualCameraRecorder:
                 "" if self.control_size is None else self.control_size[1],
             ]
         )
-        self.frame_count += 1
-        if self.frame_count % 20 == 0:
+        if (frame_index + 1) % 20 == 0:
             self._manifest_file.flush()
             if self._keypoint_file is not None:
                 self._keypoint_file.flush()
-        return True
+
+    def write_pair(
+        self,
+        real_frame_bgr,
+        virtual_frame_bgr,
+        elapsed_s=None,
+        mujoco_frame_bgr=None,
+        control_frame_bgr=None,
+        keypoint_poses=None,
+    ):
+        if self._closed:
+            return False
+        real_snap = self._snapshot_frame(real_frame_bgr)
+        virtual_snap = self._snapshot_frame(virtual_frame_bgr)
+        if real_snap is None or virtual_snap is None:
+            return False
+
+        mujoco_snap = self._snapshot_frame(mujoco_frame_bgr)
+        control_snap = self._snapshot_frame(control_frame_bgr)
+        keypoint_snap = self._snapshot_keypoints(keypoint_poses)
+        current_time = time.time() if elapsed_s is None else float(elapsed_s)
+
+        frame_index = self.frame_count
+        self.frame_count += 1
+        mujoco_index = -1
+        if mujoco_snap is not None:
+            mujoco_index = self.mujoco_frame_count
+            self.mujoco_frame_count += 1
+        control_index = -1
+        if control_snap is not None:
+            control_index = self.control_frame_count
+            self.control_frame_count += 1
+
+        return self._disk_queue.submit(
+            self._write_pair_worker,
+            frame_index,
+            real_snap,
+            virtual_snap,
+            current_time,
+            mujoco_index,
+            mujoco_snap,
+            control_index,
+            control_snap,
+            keypoint_snap,
+        )
 
     def close(self):
         if self._closed:
             return self.frame_count
         self._closed = True
+        self._disk_queue.close()
         for writer in (
             self.real_writer,
             self.virtual_writer,

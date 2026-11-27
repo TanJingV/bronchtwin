@@ -132,6 +132,13 @@ class SimulationAutomationMixin:
             evidence = monitor.check()
         except Exception as exc:
             evidence = {'reason': 'outlet_monitor_error', 'error': str(exc)}
+        navigator = getattr(self, 'auto_nav_v2', None)
+        if getattr(navigator, 'progress_navigation', False) is True:
+            navigator.outlet_notice = None
+            if (evidence and evidence.get('reason') == 'wrong_outlet_approach'
+                    and evidence.get('distal_surface_plane_support_mm', 0.) < 0.):
+                navigator.outlet_notice = evidence
+                return False
         if evidence is None:
             return False
         self._fail_auto_navigation_at_outlet(evidence)
@@ -391,36 +398,48 @@ class SimulationAutomationMixin:
         self.auto_nav_stall_frames = 0
         self.auto_nav_outlet_monitor = None
         if self.is_simulation_mode and self.mujoco_simulator is not None:
-            from closed_loop_navigation import ClosedLoopNavigator, configure_feedback_physics, feedback_control_steps
+            from closed_loop_navigation import ClosedLoopNavigator
             from coordinated_velocity_navigation import CoordinatedVelocityNavigator
-            from coordinated_navigation_profile import apply_compliant_navigation_profile
             from two_segment_tdcr_opencr.coordinated_task_jacobian import CoordinatedTaskObserver
             # Tests/adapters may supply a navigator mock; configure only the
             # real simulation controller and its physical actuator objects.
             if isinstance(self.auto_nav_v2, (AdaptiveRecedingHorizonNavigator,ClosedLoopNavigator)):
                 sim = self.mujoco_simulator
-                configure_feedback_physics(sim.model,sim.navigation_contact_guard,
-                    sim.passive_joint_controller,sim.passive_follower_controller,sim.tendon_controller,sim.contact_regularizer)
-                sim.control_steps_per_frame = feedback_control_steps(sim.model)
-                sim._physics_steps_pending = 0
-                if hasattr(self,'passive_stiffness_slider') and hasattr(self,'passive_damping_spin'):
-                    for widget,value in ((self.passive_stiffness_slider,5),(self.passive_damping_spin,.05)):
-                        widget.blockSignals(True)
-                        widget.setMinimum(min(widget.minimum(),value))
-                        widget.setValue(value)
-                        widget.blockSignals(False)
-                    self.on_passive_joint_parameters_changed()
-                # Apply after the passive-material widgets: their callback
-                # restores uniform values and would overwrite this profile.
-                self.auto_nav_physics_profile = apply_compliant_navigation_profile(
-                    sim.model, sim.passive_follower_controller, sim.navigation_contact_guard)
-                if not isinstance(self.auto_nav_v2,CoordinatedVelocityNavigator):
+                if hasattr(sim, 'blender_session') or sim.fixed_control_period:
+                    # Use the loaded model and the operator's current material settings.
+                    control_dt = (sim._manual_step_cadence.control_period_s if sim._manual_step_cadence
+                                  else sim.control_steps_per_frame * sim.model.opt.timestep)
+                else:
+                    # Retain the standalone classic simulator's legacy setup.
+                    from closed_loop_navigation import configure_feedback_physics, feedback_control_steps
+                    from coordinated_navigation_profile import apply_compliant_navigation_profile
+                    configure_feedback_physics(sim.model,sim.navigation_contact_guard,
+                        sim.passive_joint_controller,sim.passive_follower_controller,sim.tendon_controller,sim.contact_regularizer)
+                    sim.control_steps_per_frame = feedback_control_steps(sim.model)
+                    sim._physics_steps_pending = 0
+                    if hasattr(self,'passive_stiffness_slider') and hasattr(self,'passive_damping_spin'):
+                        for widget,value in ((self.passive_stiffness_slider,5),(self.passive_damping_spin,.05)):
+                            widget.blockSignals(True)
+                            widget.setMinimum(min(widget.minimum(),value))
+                            widget.setValue(value)
+                            widget.blockSignals(False)
+                        self.on_passive_joint_parameters_changed()
+                    self.auto_nav_physics_profile = apply_compliant_navigation_profile(
+                        sim.model, sim.passive_follower_controller, sim.navigation_contact_guard)
+                    control_dt = sim.control_steps_per_frame * sim.model.opt.timestep
+                controller_type = CoordinatedVelocityNavigator
+                if hasattr(sim, 'blender_session'):
+                    from branch_reach import RouteNavigator
+                    controller_type = RouteNavigator
+                if (not isinstance(self.auto_nav_v2, controller_type) or
+                        (controller_type is CoordinatedVelocityNavigator and
+                         getattr(self.auto_nav_v2, 'progress_navigation', False))):
                     navigator = (self.auto_nav_v2.navigator
                         if isinstance(self.auto_nav_v2,ClosedLoopNavigator) else self.auto_nav_v2)
-                    self.auto_nav_v2 = CoordinatedVelocityNavigator(
-                        navigator,sim.control_steps_per_frame*sim.model.opt.timestep)
-                self.auto_nav_v2.dt = sim.control_steps_per_frame*sim.model.opt.timestep
-                self.auto_nav_task_observer = CoordinatedTaskObserver(sim.tendon_controller)
+                    self.auto_nav_v2 = controller_type(navigator, control_dt)
+                self.auto_nav_v2.dt = control_dt
+                self.auto_nav_task_observer = (None if hasattr(sim, 'navigation_task_observation')
+                                               else CoordinatedTaskObserver(sim.tendon_controller))
                 try:
                     from navigation_outlet_guard import MujocoOutletMonitor
                     monitor = MujocoOutletMonitor(sim.model, sim.data)
@@ -433,6 +452,8 @@ class SimulationAutomationMixin:
                     self._fail_auto_navigation_at_outlet(
                         {'reason': 'outlet_monitor_error', 'error': str(exc)})
                     return
+        if not self.is_simulation_mode and getattr(self.auto_nav_v2, 'progress_navigation', False):
+            self.auto_nav_v2 = self.auto_nav_v2.navigator
         self.auto_nav_v2.reset(
             tracking_path,
             current_position,
@@ -445,6 +466,8 @@ class SimulationAutomationMixin:
             self.mujoco_simulator.navigation_contact_guard.reset()
             self.mujoco_simulator.set_navigation_failure_hold(False)
         self.auto_nav_state = "running"
+        self.auto_nav_budget_elapsed_s = 0.
+        self.auto_nav_budget_last_s = self._navigation_progress_time()
         self.auto_nav_failure = None
         self.has_reached_target = False
         self._enforce_navigation_physics_clock()
@@ -452,6 +475,12 @@ class SimulationAutomationMixin:
         self._auto_nav_completion_notified = False
         self.auto_nav_started_wall_s = start_requested_wall_s
         self.auto_nav_elapsed_wall_s = 0.
+        if (self.is_simulation_mode and getattr(self.auto_nav_v2, 'progress_navigation', False)
+                and hasattr(self.mujoco_simulator, 'navigation_task_observation')):
+            # Arm the feedback handshake before the first worker packet. A
+            # plain manual packet would otherwise advance unobserved frames
+            # while the GUI waits for the first automatic feedback snapshot.
+            self._request_navigation_feedback()
         if self.is_simulation_mode:
             _navigation_render_timers(self, True)
         if self.is_simulation_mode and hasattr(self, 'timer'):
@@ -463,13 +492,15 @@ class SimulationAutomationMixin:
 
     def pause_auto_navigation(self, reason="paused"):
         if self.auto_nav_state == "running":
-            self._save_navigation_frontier(reason)
+            from endpoint_contact_settling import EndpointContactSettler
+            self.auto_nav_endpoint_settler = EndpointContactSettler()
             self.auto_nav_state = "paused"
+            self._apply_simulation_auto_action(None)
             _navigation_render_timers(self, False)
             if self.is_simulation_mode and hasattr(self, 'timer'):
                 self.timer.setInterval(getattr(self.mujoco_simulator, 'timer_interval_ms', 8))
             self.auto_nav_status_label.setText("状态: 已暂停")
-            self._apply_simulation_auto_action(None)
+            self._save_navigation_frontier(reason)
 
     def _enforce_navigation_physics_clock(self):
         sim = getattr(self, 'mujoco_simulator', None)
@@ -494,11 +525,15 @@ class SimulationAutomationMixin:
             if hasattr(self.auto_nav_v2,'feedback'):
                 self.auto_nav_v2.speed = 0.
             self.auto_nav_state = "running"
+            self.auto_nav_budget_last_s = self._navigation_progress_time()
             self.auto_nav_status_label.setText("状态: 自动导航运行中")
 
     def stop_auto_navigation(self, reason="stopped"):
         self.auto_nav_state = "stopped"
         self.auto_nav_action = None
+        sim = getattr(self, 'mujoco_simulator', None)
+        if hasattr(sim, '_parked_navigation_controls'):
+            sim._parked_navigation_controls = () if reason == 'original_target_reached' else None
         # The actuator hold must precede optional recording and UI work.
         # A disk error must never leave the previous forward command active.
         self._apply_simulation_auto_action(None)
@@ -3286,20 +3321,37 @@ class SimulationAutomationMixin:
                     setattr(self.auto_nav_v2.feedback,field,self._auto_param(key))
             if 'max_section_bend' in widgets:
                 self.auto_nav_v2.feedback.max_section_bend_norm = self._auto_param('max_section_bend')/160.
+        feed_reference = None
+        if (self.is_simulation_mode and isinstance(self.auto_nav_v2, CoordinatedVelocityNavigator)
+                and hasattr(self.mujoco_simulator, 'blender_session')):
+            cfg = self.auto_nav_v2.feedback
+            feed_reference = dict(speed_mm_s=cfg.max_speed_mm_s, acceleration_mm_s2=cfg.acceleration_mm_s2,
+                                  deceleration_mm_s2=cfg.deceleration_mm_s2, source='simulation_adaptive',
+                                  contact=self.mujoco_simulator.navigation_contact_guard.status())
         previous_control_time = getattr(self.auto_nav_v2, 'last_control_time', None)
         if (self.is_simulation_mode and isinstance(self.auto_nav_v2,CoordinatedVelocityNavigator)
                 and previous_control_time != float(self.mujoco_simulator.data.time)):
             # One read-only local response estimate per physical control frame;
             # repeated UI refreshes reuse the controller's cached action.
-            self.auto_nav_v2.task_observation = self.auto_nav_task_observer.sample()
+            sim = self.mujoco_simulator
+            if hasattr(sim, 'navigation_task_observation') and previous_control_time is not None:
+                # Update filters and rate-limited commands in elapsed physics time.
+                cadence = sim._manual_step_cadence
+                control_period = (cadence.control_period_s if cadence is not None
+                                  else sim.control_steps_per_frame * sim.model.opt.timestep)
+                self.auto_nav_v2.dt = float(np.clip(sim.data.time - previous_control_time,
+                    control_period, 4 * control_period))
+            self.auto_nav_v2.task_observation = (sim.navigation_task_observation
+                if hasattr(sim, 'navigation_task_observation') else self.auto_nav_task_observer.sample())
         action = self.auto_nav_v2.compute(
             position=position,
             rotation=rotation,
             target_index=self.auto_nav_target_index,
             point_threshold=self._auto_param("point_threshold"),
             centerline_tolerance=self._auto_param("centerline_tolerance"),
-            max_step=self._auto_param("max_step"),
-            speed_scale=self._auto_param("speed_scale"),
+            max_step=3. if feed_reference is not None else self._auto_param("max_step"),
+            speed_scale=.65 if feed_reference is not None else self._auto_param("speed_scale"),
+            **(dict(feed_reference=feed_reference) if feed_reference is not None else {}),
             tip_jacobian=tip_jacobian,
             insertion_position_mm=insertion_position_mm,
             **(dict(control_time_s=float(self.mujoco_simulator.data.time))
@@ -3813,6 +3865,58 @@ class SimulationAutomationMixin:
             except Exception as e:
                 print(f"MuJoCo 自动导航 action 应用失败: {e}")
 
+    def _navigation_feedback_ready(self):
+        sim = getattr(self, 'mujoco_simulator', None)
+        if not self.is_simulation_mode or not hasattr(sim, 'navigation_task_observation'):
+            return True
+        from coordinated_velocity_navigation import CoordinatedVelocityNavigator
+        if not isinstance(self.auto_nav_v2, CoordinatedVelocityNavigator) or sim.navigation_task_observation is not None:
+            return True
+        # Arm feedback after start/resume without advancing on a stale pose.
+        self._request_navigation_feedback()
+        return False
+
+    def _request_navigation_feedback(self):
+        sim = self.mujoco_simulator
+        proximal, distal = sim.tendon_controller.segment_vectors
+        self._apply_simulation_auto_action(dict(coordinated_velocity_controller=True,
+            progress_navigation=bool(getattr(self.auto_nav_v2, 'progress_navigation', False)),
+            steering_proximal=proximal.tolist(), steering_distal=distal.tolist(),
+            forward_speed_mm_s=0., insertion_delta=0.))
+
+    def _qualify_final_action(self, action, contact, settler):
+        if not (action and action.get('coordinated_velocity_controller') and contact is not None
+                and self.mujoco_simulator.fixed_control_period
+                and self.auto_nav_target_index == len(self._get_auto_navigation_path()) - 1):
+            return action
+        original = getattr(self, 'auto_nav_original_path', self._get_auto_navigation_path())
+        target = np.asarray(original[-1])
+        tolerance = min(3., self._auto_param('point_threshold'))
+        from endpoint_contact_settling import terminal_capture_state
+        capture = terminal_capture_state(self.virtual_position, original, tolerance)
+        action['waypoint_reached'] = capture == 'capture'
+        if capture == 'missed':
+            self.pause_auto_navigation('target_plane_passed')
+            self.auto_nav_status_label.setText('状态: 已到终点截面，实际偏差超过容差，进给已停止')
+            return
+        was_parked = settler.parked_at is not None
+        outcome = settler.park(action, self.virtual_position, target, tolerance,
+                               contact, self._navigation_progress_time())
+        if outcome == 'blocked' or (outcome == 'track' and was_parked):
+            if getattr(self.auto_nav_v2, 'progress_navigation', False) is True:
+                from endpoint_contact_settling import EndpointContactSettler
+                self.auto_nav_endpoint_settler = EndpointContactSettler()
+                self.auto_nav_v2.request_recovery('capture_retry')
+                return self._compute_auto_navigation_action()
+            self.pause_auto_navigation('target_contact_not_released' if outcome == 'blocked'
+                                       else 'target_drifted_after_stop')
+            self.auto_nav_status_label.setText('状态: 终点停车验证未通过，进给已停止')
+            return
+        if outcome == 'hold':
+            action = settler.hold_action()
+        action['waypoint_reached'] = outcome == 'arrived'
+        return action
+
     def _automation_frame_update(self):
         try:
             if self.auto_nav_state == 'running' and getattr(self, 'auto_nav_started_wall_s', None) is not None:
@@ -3822,14 +3926,33 @@ class SimulationAutomationMixin:
                 or self.mujoco_simulator is None
                 or self.mujoco_simulator.control_frame_complete
             ):
-                if self._check_auto_navigation_outlet():
+                if getattr(self.auto_nav_v2, 'progress_navigation', False) is True:
+                    now = self._navigation_progress_time()
+                    self.auto_nav_budget_elapsed_s += max(0., now-self.auto_nav_budget_last_s)
+                    self.auto_nav_budget_last_s = now
+                    if self.auto_nav_budget_elapsed_s >= 180.:
+                        self.pause_auto_navigation('navigation_budget_180s')
+                        self.auto_nav_status_label.setText('状态: 180 秒仿真预算内未稳定到达，导航已暂停')
+                        return
+                if self._check_auto_navigation_outlet() or not self._navigation_feedback_ready():
                     return
-                action = self._compute_auto_navigation_action()
+                settler = getattr(self, 'auto_nav_endpoint_settler', None)
+                parking = settler is not None and settler.parked_at is not None
+                action = settler.hold_action() if parking else self._compute_auto_navigation_action()
                 if action is None:
                     self.stop_auto_navigation()
                     return
                 else:
                     self.auto_nav_action = action
+                    rewind = action.get('rewind_waypoint_index')
+                    if rewind is not None and getattr(self.auto_nav_v2, 'progress_navigation', False):
+                        self.auto_nav_target_index = int(np.clip(rewind, 1, len(self._get_auto_navigation_path())-1))
+                        self.auto_nav_passed_count = self.auto_nav_target_index
+                        self._refresh_auto_navigation_guides()
+                    if action.get('tendon_recovery_fault'):
+                        self.pause_auto_navigation(action['tendon_recovery_fault'])
+                        self.auto_nav_status_label.setText('状态: 驱动达到拉力限幅后未能恢复控制，已停止进给并暂停')
+                        return
                     constant_feed = bool(action.get("constant_forward_feed", False) or action.get("closed_loop_forward_feed",False))
                     contact_status = None
                     if self.is_simulation_mode and self.mujoco_simulator is not None:
@@ -3855,9 +3978,12 @@ class SimulationAutomationMixin:
                             )
                             return
                         watchdog = getattr(self, "auto_nav_progress_watchdog", None)
-                        if not constant_feed and watchdog is not None and watchdog.stalled(
-                            float(action.get("path_progress_mm", 0.)), self._navigation_progress_time()
-                        ):
+                        check_progress = not constant_feed or action.get('coordinated_velocity_controller', False)
+                        if (not getattr(self.auto_nav_v2, 'progress_navigation', False)
+                                and check_progress and watchdog is not None and watchdog.stalled(
+                            float(action.get("path_progress_mm", 0.)), self._navigation_progress_time(),
+                            parked=parking
+                        )):
                             self.pause_auto_navigation("no_progress_35_sim_seconds" if self.is_simulation_mode
                                                        else "no_progress_35_seconds")
                             self.auto_nav_status_label.setText(
@@ -3867,7 +3993,12 @@ class SimulationAutomationMixin:
                         if not constant_feed and contact_status["phase"] == "wall_backoff":
                             action["insertion_step_mm"] = min(float(action.get("insertion_step_mm", 0.)), -0.05)
                             action["insertion_delta"] = action["insertion_step_mm"] / 577.0
-                    if contact_status is not None and not constant_feed:
+                    if contact_status is not None and action.get('coordinated_velocity_controller'):
+                        action = self._qualify_final_action(action, contact_status, settler)
+                        if action is None:
+                            return
+                        self.auto_nav_action = action
+                    elif contact_status is not None and not constant_feed:
                         from endpoint_contact_settling import EndpointContactSettler
                         settler = getattr(self, "auto_nav_endpoint_settler", None)
                         if settler is None:
@@ -3902,7 +4033,10 @@ class SimulationAutomationMixin:
                             self.auto_nav_target_index = next_waypoint_index(
                                 path,self.auto_nav_target_index,getattr(self,"auto_nav_waypoint_spacing_mm",5.))
                             self.auto_nav_passed_count = self.auto_nav_target_index
-                            action = self._compute_auto_navigation_action()
+                            action = self._qualify_final_action(self._compute_auto_navigation_action(),
+                                                                contact_status, settler)
+                            if action is None:
+                                return
                             self._refresh_auto_navigation_guides()
                             self.auto_nav_action = action
                             self._update_navigation_target_window(action)
@@ -3944,6 +4078,15 @@ class SimulationAutomationMixin:
                                     'approach': '入弯减速', 'core': '弯中通过',
                                     'recovery': '出弯恢复', 'straight': '直线巡航',
                                 }.get(action.get('curvature_speed_phase'), '路径跟踪')
+                                if action.get('endpoint_contact_settling'):
+                                    phase_text = '终点停车确认'
+                                elif action.get('tendon_recovery'):
+                                    phase_text = '驱动恢复 · 暂停进给'
+                                elif action.get('feed_speed_source') in ('simulation_adaptive', 'simulation_v1'):
+                                    phase_text = {'curve': phase_text, 'heading': '转向对准',
+                                                  'contact': '接触减速', 'response': '先调弯后推进',
+                                                  'endpoint': '终点减速'}.get(
+                                                      action.get('feed_limiting_reason'), '路径跟踪')
                                 distal_text = (' · 远端快速调整'
                                                if action.get('distal_bend_response', 0.) > .5 else '')
                                 self.auto_nav_status_label.setText(
@@ -4043,6 +4186,8 @@ class SimulationAutomationMixin:
             ]
             self.vla_csv_writer = csv.DictWriter(self.vla_csv_file, fieldnames=fields)
             self.vla_csv_writer.writeheader()
+            from dual_camera_recording import AsyncDiskQueue
+            self._vla_disk_queue = AsyncDiskQueue(name="vla-episode-writer", maxsize=512)
             self.vla_sample_index = 0
             self.vla_recording = True
             self.vla_record_cb.setChecked(True)
@@ -4056,16 +4201,23 @@ class SimulationAutomationMixin:
     def stop_vla_episode(self):
         if not self.vla_recording:
             return
+        self.vla_recording = False
+        self._close_vla_files()
         try:
             self._write_vla_metadata(completed=True)
         except Exception as e:
             print(f"VLA metadata 保存失败: {e}")
-        self.vla_recording = False
-        self._close_vla_files()
         if hasattr(self, "vla_status_label"):
             self.vla_status_label.setText(f"采集完成，共 {self.vla_sample_index} 帧")
 
     def _close_vla_files(self):
+        disk_queue = getattr(self, "_vla_disk_queue", None)
+        if disk_queue is not None:
+            try:
+                disk_queue.close()
+            except Exception:
+                pass
+            self._vla_disk_queue = None
         for attr in ("vla_jsonl_file", "vla_csv_file"):
             file_obj = getattr(self, attr, None)
             if file_obj is not None:
@@ -4116,11 +4268,34 @@ class SimulationAutomationMixin:
         with open(os.path.join(self.vla_episode_dir, "metadata.json"), "w", encoding="utf-8") as file:
             json.dump(self._json_safe(metadata), file, ensure_ascii=False, indent=2)
 
+    @staticmethod
+    def _write_vla_png_worker(category, absolute, img_copy):
+        if not cv2.imwrite(absolute, img_copy):
+            print(f"VLA 图像保存失败 ({category}): {absolute}")
+
+    def _write_vla_row_worker(self, sample_safe, flush_now):
+        if self.vla_jsonl_file is None or self.vla_csv_writer is None:
+            return
+        self.vla_jsonl_file.write(json.dumps(sample_safe, ensure_ascii=False) + "\n")
+        csv_row = {key: sample_safe.get(key, "") for key in self.vla_csv_writer.fieldnames}
+        for key, value in csv_row.items():
+            if isinstance(value, (dict, list)):
+                csv_row[key] = json.dumps(value, ensure_ascii=False)
+        self.vla_csv_writer.writerow(csv_row)
+        if flush_now:
+            self.vla_jsonl_file.flush()
+            self.vla_csv_file.flush()
+
     def _save_vla_image(self, category, image):
         if image is None:
             return None
         relative = os.path.join(category, f"{self.vla_sample_index:08d}.png")
         absolute = os.path.join(self.vla_episode_dir, relative)
+        disk_queue = getattr(self, "_vla_disk_queue", None)
+        if disk_queue is not None:
+            img_copy = np.ascontiguousarray(image).copy()
+            if disk_queue.submit(self._write_vla_png_worker, category, absolute, img_copy):
+                return relative.replace("\\", "/")
         try:
             if cv2.imwrite(absolute, np.asarray(image)):
                 return relative.replace("\\", "/")
@@ -4211,14 +4386,12 @@ class SimulationAutomationMixin:
                 # those fields as synchronized observation ground truth.
                 sample['processing_outputs_synchronized'] = False
             sample = self._json_safe(sample)
-            self.vla_jsonl_file.write(json.dumps(sample, ensure_ascii=False) + "\n")
-            csv_row = {key: sample.get(key, "") for key in self.vla_csv_writer.fieldnames}
-            for key, value in csv_row.items():
-                if isinstance(value, (dict, list)):
-                    csv_row[key] = json.dumps(value, ensure_ascii=False)
-            self.vla_csv_writer.writerow(csv_row)
-            self.vla_jsonl_file.flush()
-            self.vla_csv_file.flush()
+            disk_queue = getattr(self, "_vla_disk_queue", None)
+            if disk_queue is not None:
+                flush_now = ((self.vla_sample_index + 1) % 20 == 0)
+                disk_queue.submit(self._write_vla_row_worker, sample, flush_now)
+            else:
+                self._write_vla_row_worker(sample, True)
             self.vla_sample_index += 1
             self.vla_status_label.setText(f"正在采集: {self.vla_sample_index} 帧")
         except Exception as e:

@@ -1,6 +1,7 @@
 """Single-writer RGB frame mailbox. Shared memory is owned by the workbench."""
 from multiprocessing.shared_memory import SharedMemory
 import struct
+import sys
 import numpy as np
 
 HEADER = struct.Struct('<QdQ7d')
@@ -10,7 +11,9 @@ FRAME_SIZES = {'tip': (480, 480), 'overview': (640, 480)}
 class FrameReader:
     def __init__(self, name, width=640, height=480, create=False):
         self.width, self.height = width, height
-        self.memory = SharedMemory(name=name, create=create, size=HEADER.size+width*height*3)
+        # An independent Blender process must not unlink its parent’s mailbox on exit.
+        tracking = {'track': create} if sys.version_info >= (3, 13) else {}
+        self.memory = SharedMemory(name=name, create=create, size=HEADER.size+width*height*3, **tracking)
         self.owner = create
         self.last_sequence = 0
         if create:

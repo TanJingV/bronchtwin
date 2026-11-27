@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "upstream_url": "https://github.com/google-deepmind/mujoco.git",
+  "base_commit": "ac60eae30fa7e0d31315c38d9476752fb81be67e",
+  "included_upstream_fix_commit": "9ae9bad0100d586646ab69b7aef9050e63e2f878",
+  "patch": "mujoco_v1.patch",
+  "patch_sha256": "7fe538fdc9bab90092a272da3e8543b277734c58809ca19b22e77869cf0ea552",
+  "released_binary_sha256": "328b09ce9a7712f81069b8e7f1bb65b997c0a64aa2e616cfec41d9c230b9a133",
+  "released_version": "4.0.0+official_sparse_cholesky_fix+rigid_cache_parallel+exact_rod_solver+fused_bvh",
+  "compiler": "MSVC 19.29.30154.0 / Visual Studio 2019 x64 / Release",
+  "python_abi": "CPython 3.12 Windows amd64",
+  "cmake": {
+    "generator": "Visual Studio 16 2019",
+    "platform": "x64",
+    "configuration": "Release",
+    "target": "mujoco",
+    "options": {
+      "MUJOCO_BUILD_EXAMPLES": "OFF",
+      "MUJOCO_BUILD_SIMULATE": "OFF",
+      "MUJOCO_BUILD_STUDIO": "OFF",
+      "MUJOCO_BUILD_TESTS": "OFF",
+      "MUJOCO_USE_FILAMENT": "OFF",
+      "MUJOCO_WITH_USD": "OFF",
+      "MUJOCO_ENABLE_AVX": "ON",
+      "MUJOCO_ENABLE_AVX_INTRINSICS": "ON",
+      "MUJOCO_ENABLE_LTO": "ON"
+    }
+  },
+  "modified_source_files": [
+    {
+      "path": "src/engine/CMakeLists.txt",
+      "source_sha256": "aaca3958905b1ec50452a29dde68b89a9b432ae8c18b518b95d0007608838c0f",
+      "normalized_sha256": "1a8d07da82b9e24bc3cadf8f245a97cd3e48ffee1d203a90d15d13d515af7b75"
+    },
+    {
+      "path": "src/engine/engine_collision_driver.c",
+      "source_sha256": "bee7e52abca89ecda6ffa6701d1582fed8514602e007f396e01ce9f47b7cdeb0",
+      "normalized_sha256": "a6af6950122d827569130240a88e569b0e62ddc7bddab016010a391e18171cec"
+    },
+    {
+      "path": "src/engine/engine_core_smooth.c",
+      "source_sha256": "03f5a332278d67b2f58f3079e33c5d49cad6387aaafcf1c767edbb9df9864125",
+      "normalized_sha256": "6fc296d99702d987227d2fb37d6f8b17d30ba126c538b6144663ab264d6ecb0c"
+    },
+    {
+      "path": "src/engine/engine_core_util.c",
+      "source_sha256": "5cb1a35b26ec3cc567b8fa771dc91f7ca7427e97b2c09b9b576c2017ade78f49",
+      "normalized_sha256": "2fce9fbaa66b57dce9477adec84478e11796e0c181883453c9418fd1ca32dee3"
+    },
+    {
+      "path": "src/engine/engine_derivative.c",
+      "source_sha256": "e4662e729948bd5f1aaef0a9f680d2eabf45c24682e556cd291df3c03d412de7",
+      "normalized_sha256": "f3aaef452ec7571a2f1d6803754bc2d1f2a4d356d4ca1531f84ee27d50a8f474"
+    },
+    {
+      "path": "src/engine/engine_io.c",
+      "source_sha256": "44a89fffa78e680b78f253789a840364afc129730ce76cf97d7dde54396ec933",
+      "normalized_sha256": "1ba33dadb52c02858b4e32c28d91116edb1b79b3a46d67d422164bd56820f80c"
+    },
+    {
+      "path": "src/engine/engine_setconst.c",
+      "source_sha256": "4ddf763c31fbd0261a7ac3b84168b8fa4aedac101f063a5348952160b24466b6",
+      "normalized_sha256": "0f24e5c12539cfa0e696ff2c0cb830072b16f1d3550644576cba0b3f4315dd42"
+    },
+    {
+      "path": "src/engine/engine_solver.c",
+      "source_sha256": "b48b1cb3a8d715fbba4e62f4cf8f1d2fc82d9075b054b25d9699b62ce21d83d4",
+      "normalized_sha256": "5bd98bd08ace800b86ac4482c893b1d72e64e050c7b3fc0cada89580930384cd"
+    },
+    {
+      "path": "src/engine/engine_util_solve.c",
+      "source_sha256": "9dcaa48591929c9d4492a5d64c835a3a1a815a907406226ae337df9978e13c86",
+      "normalized_sha256": "b22a97ca1554698739d65ca956b1638fe887e50d879d20758145438014272e16"
+    },
+    {
+      "path": "src/engine/engine_util_solve.h",
+      "source_sha256": "549d418af1c5ef854054baf102103a3aa7dc6489b39d869d543dc4396b698f0d",
+      "normalized_sha256": "dd290234ccae4671bdc746ef345e3e012d0a3bf8a0ae2819e87e4765ce13030b"
+    },
+    {
+      "path": "src/user/user_model.cc",
+      "source_sha256": "827416eeb02690f880ebed6d043098be753a522fbc80d1950d347e0558e42692",
+      "normalized_sha256": "be3db8f963e5a6f9714a6d2d83f583d5cf19cee24857976780630455c706e5e8"
+    },
+    {
+      "path": "src/engine/engine_rigid_cache.cc",
+      "source_sha256": "1ccd448c767db937b1e7556162ba457360b9d7cfead7e4b6a07d5a11f05fb576",
+      "normalized_sha256": "9c2873fd0894bf2a8d2fd958688df94a025be91f3a1c75fd086cc626f8c0d17a"
+    },
+    {
+      "path": "src/engine/engine_rigid_cache.h",
+      "source_sha256": "e5bd9ea6231b5a5ff2663ac4ad143e2eb79b2431ca421d70d0e95c899e5fcc49",
+      "normalized_sha256": "5acf11dbedd5f323890ca62c239d49dd634c6192504312a7d1097bc39c3353d9"
+    },
+    {
+      "path": "src/engine/engine_rigid_parallel.c",
+      "source_sha256": "5e20ddd1f50358f748784dfede2be586e667bc3f2e12b777bdccf561635ca6e3",
+      "normalized_sha256": "de96509b1d90ef0a99344f41ed787d6f53b88c49779e4836d6bb8d37411269fb"
+    },
+    {
+      "path": "src/engine/engine_rigid_parallel.h",
+      "source_sha256": "58a0696b6746267864eec37232346cfb49c66b4aa79954e1359e9baa656c22e8",
+      "normalized_sha256": "58a0696b6746267864eec37232346cfb49c66b4aa79954e1359e9baa656c22e8"
+    }
+  ]
+}

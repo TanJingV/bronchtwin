@@ -1,5 +1,5 @@
-// Windows GUI entry. Launch the existing workbench with its selected verified
-// engine; do not import an experimental UI or change any controller settings.
+// Windows GUI entry. Select the requested workbench through the shared Python
+// bootstrap, using the verified engine and unchanged controller settings.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -21,12 +21,13 @@ using System.Windows.Forms;
 
 namespace BronchoscopeDesktop {
     internal sealed class Options {
-        public bool Check;
+        public bool Check, Console;
         public string RenderProfile, Python;
         public static Options Parse(string[] args) {
             var result = new Options();
             for (int i = 0; i < args.Length; i++) {
                 if (args[i] == "--check") result.Check = true;
+                else if (args[i] == "--console") result.Console = true;
                 else if (args[i] == "--python" && i+1 < args.Length) result.Python = args[++i];
                 else if (args[i] == "--render-profile" && i+1 < args.Length) {
                     result.RenderProfile = args[++i];
@@ -166,7 +167,8 @@ namespace BronchoscopeDesktop {
         }
         public ProcessStartInfo StartInfo(Options options) {
             var info = new ProcessStartInfo(Python,
-                options.Check ? "-m mujoco_desktop_system.desktop_launcher.probe" : "-m mujoco_desktop_system.desktop_launcher");
+                "-m mujoco_desktop_system.desktop_launcher" +
+                (options.Console ? " --console" : "") + (options.Check ? " --check" : ""));
             info.WorkingDirectory = Root;
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
@@ -197,18 +199,19 @@ namespace BronchoscopeDesktop {
             info.EnvironmentVariables["PATH"] = String.Join(Path.PathSeparator.ToString(), paths) + Path.PathSeparator + info.EnvironmentVariables["PATH"];
             return info;
         }
-        public Dictionary<string, object> Describe() {
+        public Dictionary<string, object> Describe(Options options) {
             return new Dictionary<string, object> {
                 { "project_root", Root }, { "python", Python }, { "model", Model },
                 { "engine_python", EnginePython }, { "binary_sha256", BinaryHash },
-                { "application_entry", "mujoco_desktop_system" }, { "process_physics", "1" }
+                { "application_entry", "mujoco_desktop_system" },
+                { "console", options.Console }, { "process_physics", "1" }
             };
         }
     }
 
     internal sealed class Splash : Form {
         public readonly Label Status;
-        public Splash() {
+        public Splash(bool console) {
             Text = Program.Title;
             Icon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
             ClientSize = new Size(460, 190);
@@ -217,6 +220,7 @@ namespace BronchoscopeDesktop {
             MaximizeBox = false;
             MinimizeBox = false;
             ControlBox = false;
+            ShowInTaskbar = false;
             BackColor = Color.FromArgb(23, 36, 53);
             ForeColor = Color.FromArgb(238, 245, 250);
             Font = new Font("Microsoft YaHei UI", 10F);
@@ -226,7 +230,7 @@ namespace BronchoscopeDesktop {
             Controls.Add(logo);
             Controls.Add(new Label { Text = Program.Title, AutoSize = true,
                 Location = new Point(99, 31), Font = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold) });
-            Controls.Add(new Label { Text = "MuJoCo · 原工作台", AutoSize = true,
+            Controls.Add(new Label { Text = "Blender · 原生控制区 / 原工作台", AutoSize = true,
                 Location = new Point(102, 69), ForeColor = Color.FromArgb(165, 186, 204) });
             Status = new Label { Text = "正在检查运行环境…", AutoSize = false,
                 Location = new Point(28, 114), Size = new Size(404, 30), ForeColor = Color.FromArgb(199, 218, 231) };
@@ -249,7 +253,7 @@ namespace BronchoscopeDesktop {
         private bool visible, finishing;
         public WorkbenchContext(string root, Options options, SessionLog log) {
             this.root = root; this.options = options; this.log = log;
-            splash = new Splash();
+            splash = new Splash(options.Console);
             timer = new System.Windows.Forms.Timer { Interval = 150 };
             timer.Tick += Tick;
             splash.Shown += delegate { splash.BeginInvoke(new Action(Start)); };
@@ -258,7 +262,7 @@ namespace BronchoscopeDesktop {
         private void Start() {
             try {
                 var plan = LaunchPlan.Load(root, options);
-                log.Write(LaunchPlan.Json.Serialize(plan.Describe()));
+                log.Write(LaunchPlan.Json.Serialize(plan.Describe(options)));
                 splash.Status.Text = "正在打开工作台，请稍候…";
                 child = Program.StartChild(plan, options, log,
                     delegate(int pid) { Interlocked.Exchange(ref runtimePid, pid); });
@@ -289,7 +293,7 @@ namespace BronchoscopeDesktop {
                     IntPtr window = gui.HasExited ? IntPtr.Zero : gui.MainWindowHandle;
                     if (window != IntPtr.Zero && Program.IsWindowVisible(window)) {
                         visible = true;
-                        log.Write("Original workbench window ready after " + elapsed.Elapsed.TotalSeconds.ToString("F2") + " s");
+                        log.Write("Workbench window ready after " + elapsed.Elapsed.TotalSeconds.ToString("F2") + " s");
                         splash.Hide();
                     } else if (elapsed.Elapsed.TotalSeconds > 15) {
                         splash.Status.Text = "正在加载界面组件（" + (int)elapsed.Elapsed.TotalSeconds + " 秒）…";
@@ -328,6 +332,7 @@ namespace BronchoscopeDesktop {
         private static string StatePath(string root) { return Path.Combine(root, "data", "logs", "desktop_launcher", "running.json"); }
         public static Process StartChild(LaunchPlan plan, Options options, SessionLog log, Action<int> onRuntimePid = null) {
             var process = new Process { StartInfo = plan.StartInfo(options) };
+            log.Write("Python entry: " + process.StartInfo.Arguments);
             string prefix = "BRONCHOSCOPE_DESKTOP_PID:" + plan.RuntimeToken + ":";
             process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) {
                 if (e.Data == null) return;
@@ -394,7 +399,7 @@ namespace BronchoscopeDesktop {
                     var report = new Dictionary<string, object>();
                     try {
                         var plan = LaunchPlan.Load(root, options);
-                        report = plan.Describe();
+                        report = plan.Describe(options);
                         using (var process = StartChild(plan, options, log)) {
                             process.WaitForExit();
                             Result = process.ExitCode;

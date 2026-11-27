@@ -1,24 +1,13 @@
 {
   "name": "BronchTwin",
   "version": "0.1.0",
-  "date": "2026-11-17",
-  "status": "integration_candidate",
-  "platform": "Windows x64 / CPython 3.12 / Blender",
-  "engine_manifest": "runtime/engine/manifest.json",
-  "model_profile": "mujoco_desktop_system/modeling_v2/legacy_model_profile.json",
-  "source_provenance": "config/integration_sources.json",
-  "excluded": [
-    "data/",
-    "__pycache__/",
-    ".venv*/",
-    ".git/",
-    "release_manifest.json"
-  ],
+  "file_count": 337,
+  "total_bytes": 239256645,
   "files": [
     {
       "path": ".gitignore",
-      "bytes": 33,
-      "sha256": "7d134624aa6f04fe75bfea019fdc8b717436aacd83b44413c13b6a1b937067eb"
+      "bytes": 81,
+      "sha256": "3eea83857e6fc5a0573cc4e0785f519c686b8c9de2665c43a1595979c65a1f9c"
     },
     {
       "path": "blender_live/assets/airway_mucosa_albedo.png",
@@ -27,13 +16,8 @@
     },
     {
       "path": "blender_live/blender_app.py",
-      "bytes": 72224,
-      "sha256": "f8c476c9837a916e068d3b94942d1c733bf46d0b9fcb1387f15ffe8085114ecf"
-    },
-    {
-      "path": "blender_live/gui_diag.log",
-      "bytes": 48884,
-      "sha256": "5284f6a5d31663bdb9a42643364d439a6159946e3bed111368ffb6efbaa1a382"
+      "bytes": 77587,
+      "sha256": "31704544e45ddcad6aed69d77037bd954bdcaa870e1dc682f6843f82955ee5d7"
     },
     {
       "path": "blender_live/mucosa_material.py",
@@ -41,19 +25,24 @@
       "sha256": "b1577ad22c98a70114763383d9182a0f18c530bcfb6162007e74f46661e895fb"
     },
     {
+      "path": "blender_live/native_controls.py",
+      "bytes": 11409,
+      "sha256": "eb3e4305a251932d5fbba922f6601aa4386c8b5002cdafd6b69ecba9cdaec476"
+    },
+    {
       "path": "blender_live/scene_export.py",
-      "bytes": 7696,
-      "sha256": "1830028e5923e074afc9e4dcf1e69fdfa489e9202e4c7e8a40e68e112d5c9610"
+      "bytes": 7706,
+      "sha256": "db080280cc992ab94b4ebb55d79489380445337fd161505bf892d0f7362c76ef"
     },
     {
       "path": "blender_live/twin_view.py",
-      "bytes": 8538,
-      "sha256": "3a5927b2596660c55e88325aaf08edd3680ce3bb7513ea11b0df065a25f9620b"
+      "bytes": 9702,
+      "sha256": "925d1dde71ae86a2cf135d88ee2de27da6128495bc646623afdf04ac429ed70e"
     },
     {
       "path": "BronchTwin.exe",
-      "bytes": 58880,
-      "sha256": "d8be3dc91c28c38443b6962966f45b83e4e9f2305beb850689b9ad99deb44a21"
+      "bytes": 154112,
+      "sha256": "df299cb712905c14667ccdf48db6d98a0c2c53aa06a1edd0be1311e5c2fa9eb9"
     },
     {
       "path": "config/calibration/camera_current_registration.json",
@@ -72,8 +61,8 @@
     },
     {
       "path": "config/integration_sources.json",
-      "bytes": 250,
-      "sha256": "7bee4dc5189c8dda0425204e0f80ffd3b5aa581ba795988d7c003b7f25460265"
+      "bytes": 1103,
+      "sha256": "3a3c42074fd2d1df0d7802745f0042af0df8800d22f59d01354b0dcaabce2cb1"
     },
     {
       "path": "config/ndi.json",
@@ -81,19 +70,109 @@
       "sha256": "71436d4b5a024836b318587db50512795929932f88f8cbf74a5ba6781db6f185"
     },
     {
+      "path": "config/ui_icons/app_icon_256.png",
+      "bytes": 20296,
+      "sha256": "c0a4f7581f627f8efb6f9a8de659364fedbf3d099187f7b5a56417a914ffce3e"
+    },
+    {
+      "path": "config/ui_icons/spin_down_clinical.png",
+      "bytes": 334,
+      "sha256": "fdeeaa4cdb9be13b2e32831446c810f0c81c78d0cf372f2e9965e78a2a57b4e1"
+    },
+    {
+      "path": "config/ui_icons/spin_down_dis_clinical.png",
+      "bytes": 325,
+      "sha256": "288b63f28c3df4dfd1765337108422736facd3e4a7f051767bac786187ac2156"
+    },
+    {
+      "path": "config/ui_icons/spin_down_dis_titanium.png",
+      "bytes": 321,
+      "sha256": "c2aff2f7300e31624ede5ba3727952e634d503cc0dbb3d0c09857c39e5ad9a72"
+    },
+    {
+      "path": "config/ui_icons/spin_down_hover_clinical.png",
+      "bytes": 321,
+      "sha256": "c331293dfc74e9acc58a40746ed5e3ba6084003f7de445f564b58d9ac230e589"
+    },
+    {
+      "path": "config/ui_icons/spin_down_hover_titanium.png",
+      "bytes": 315,
+      "sha256": "455faed5eab8c69b700b99d390aed5171e5041cb7e2ecde86230b0237dcfd644"
+    },
+    {
+      "path": "config/ui_icons/spin_down_titanium.png",
+      "bytes": 325,
+      "sha256": "fb91a290b841999363210addf27bbc223896244a43e0b75f89a2d20dc48d6e95"
+    },
+    {
+      "path": "config/ui_icons/spin_up_clinical.png",
+      "bytes": 320,
+      "sha256": "507388b056e0af66ca48370e227caa4c72b2d845a36d4742a044615ff5cc4d30"
+    },
+    {
+      "path": "config/ui_icons/spin_up_dis_clinical.png",
+      "bytes": 326,
+      "sha256": "352f0055774d9e56f76f97a8e596a1abb71575301aebedb8d19a3b91e4514e7e"
+    },
+    {
+      "path": "config/ui_icons/spin_up_dis_titanium.png",
+      "bytes": 325,
+      "sha256": "22b426a1153e2967edeed224eb8367fe5434c4277f26a41e6cdce05343f097ef"
+    },
+    {
+      "path": "config/ui_icons/spin_up_hover_clinical.png",
+      "bytes": 321,
+      "sha256": "7c26078603f0ab0b3a00e0b5170853946f09360ed91b9c45493e0c9f6dc74677"
+    },
+    {
+      "path": "config/ui_icons/spin_up_hover_titanium.png",
+      "bytes": 318,
+      "sha256": "65ea773bb25366d1c31b944ae833ba429a820dbb8c1b30ec4e3b020a7fa55896"
+    },
+    {
+      "path": "config/ui_icons/spin_up_titanium.png",
+      "bytes": 308,
+      "sha256": "c799a99b32333de42d1cc7be4090dfeae5c0b2eaa925afde8c0693ab74e3ef66"
+    },
+    {
+      "path": "config/ui_preferences.json",
+      "bytes": 276,
+      "sha256": "13d168184d21fcb2c84f542c66798dfd88211dc0ba30a4074fa8b2784ef31b76"
+    },
+    {
       "path": "docs/contact_performance.md",
-      "bytes": 6438,
-      "sha256": "a2283be13b6d590b79973d05674df37bb329e2e4df4d6c4e03321acad0ca0e83"
+      "bytes": 2379,
+      "sha256": "c8bd7ed14a841302190f37137136d44330823da0be54ea8d74e332330c5417ad"
+    },
+    {
+      "path": "docs/linux_server.md",
+      "bytes": 1867,
+      "sha256": "3cce83df0a654037ca87e808a32f7df405ff7a8a496dfb1ecc720ebe815679f7"
     },
     {
       "path": "docs/mucosa_rendering.md",
-      "bytes": 7414,
-      "sha256": "ad3a872201b7cd8d813802823afbb5a2b6b5ccc1a144dec71ec8a45fc44ad5a3"
+      "bytes": 2202,
+      "sha256": "5c8b50058094e13a0f93203a504465b9f286700f19d71a631f21f675663950c0"
+    },
+    {
+      "path": "docs/native_workspace.md",
+      "bytes": 2034,
+      "sha256": "73e90c77d4fa53a09a73edc466117531b3ebe564bb89c8e04c1655a8558209d3"
+    },
+    {
+      "path": "docs/navigation_performance.md",
+      "bytes": 2985,
+      "sha256": "9d6a7a3ad861dac829370015b72a90df4d1ec77199cee430cb32f644c6d7c3e9"
     },
     {
       "path": "docs/return_response.md",
-      "bytes": 3889,
-      "sha256": "0dd4ad523a7472683ec14a7c8de9141f0dc841790059d3e47453679af0c2aff2"
+      "bytes": 2181,
+      "sha256": "eb1ce626a3f9ddf33b215d58ce0818933a8b10f69fc4766f8e5f7615d15dfa69"
+    },
+    {
+      "path": "docs/workbench_ui.md",
+      "bytes": 1903,
+      "sha256": "b0421fc0f66cb4d567df606ff0d0aaaad8d8d1c0d34440785f6c54fe0ead1479"
     },
     {
       "path": "integration/__init__.py",
@@ -107,8 +186,8 @@
     },
     {
       "path": "integration/frame_channel.py",
-      "bytes": 2195,
-      "sha256": "120a7d8481ec39c6290e9bf5efd97b7f67e4517a97d34f6aae27f1aff8eff915"
+      "bytes": 2383,
+      "sha256": "b7a912164e3e2a1607e060e398ecade1d50dd9931a01552aeb39c139add0dcda"
     },
     {
       "path": "integration/gym_view.py",
@@ -116,24 +195,29 @@
       "sha256": "9c6623aab2c8c0a870946e63e79ee8632fa149570df3712ab4a6201b69febbec"
     },
     {
+      "path": "integration/native_input.py",
+      "bytes": 6665,
+      "sha256": "d65974f50fba9ae1001181551c609ed9e06874d33d9fe480b3170f443bea0fbb"
+    },
+    {
       "path": "integration/processes.py",
-      "bytes": 3039,
-      "sha256": "e50b6908c6aaff5254bedb150686a473d05e592d5514108f9a71bedc1c661a0c"
+      "bytes": 3168,
+      "sha256": "58b697d55a6eccd0fd0ba5f2923439f3b5ad80196a1dba43de28ebbab9da6fca"
     },
     {
       "path": "integration/session.py",
-      "bytes": 6391,
-      "sha256": "0474acc07943f8fa700a84d6d5250d84a4ec91bb7452b19801fe451133f26856"
+      "bytes": 8919,
+      "sha256": "38a09d250203ae33d0aaf47b379969535b91c6d2fc7cb737b5ce28584faedfcd"
     },
     {
       "path": "integration/workbench.py",
-      "bytes": 7850,
-      "sha256": "6afc261115c477d4c6730aeec2c91fe2da8cb756270f803873113df81663db01"
+      "bytes": 8567,
+      "sha256": "9bccb0e47f9caa7c224dae7de7c8c82bae28e422943572af87c4e73edaee6c53"
     },
     {
       "path": "launch.py",
-      "bytes": 244,
-      "sha256": "d63a86f8b5b6c67e4f2b71d62b9da1c57dc1004ff0c464a5e2fc1e50d384533a"
+      "bytes": 251,
+      "sha256": "048fdbfc4cfe6ba10b3e64b13e58c06e65f06d03f0ddeae2636fa0a21d072d14"
     },
     {
       "path": "mujoco_desktop_system/__init__.py",
@@ -217,18 +301,18 @@
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/__main__.py",
-      "bytes": 625,
-      "sha256": "79120e898920a8f7a59a204161a0c8c050aedde864ae0d1f3e6506c81df9633c"
+      "bytes": 833,
+      "sha256": "3a4eaf6208d07c30704b0d37b0604e7687ff1348092a77e7bea1ced1efe73cdf"
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/app.ico",
-      "bytes": 35960,
-      "sha256": "0d566dfaa59600b87bb66a28870bfe2eec6c96a12174a46f063cdd62bd30dd8e"
+      "bytes": 130958,
+      "sha256": "125c0ed7c28fcafb75b38099466e9b051f50ce19d43594af8927fe9273575379"
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/bootstrap.py",
-      "bytes": 4205,
-      "sha256": "4a9cd69632e3ff34e1d52ee142aec3fda8f98dc83b63f74c3fd48ad2b51eeebe"
+      "bytes": 5811,
+      "sha256": "c976af69ae1a3c51a801ba76943b512ed3f1f6e8fe4c1846ad0845ad983495aa"
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/build.ps1",
@@ -242,8 +326,8 @@
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/Launcher.cs",
-      "bytes": 24547,
-      "sha256": "def7585878d268dc0bddaba13e56b3dc04057aef17309dff3c5b6f5088c6443c"
+      "bytes": 24868,
+      "sha256": "0c50e2bd91dadfd3c701e97042e110402aff8eb91eb8ebfd04a6a1ce8d309f58"
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/launcher.manifest",
@@ -252,18 +336,18 @@
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/make_icon.py",
-      "bytes": 1271,
-      "sha256": "5d3901c4a0923e71b70a258f91f69ad98272a1a68cce190227e36f0c790b2562"
+      "bytes": 8954,
+      "sha256": "a3ed4a37fe5084e8a65f09260bbc8d3fb2552d515158f44c0daf7fe4ed8a134f"
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/probe.py",
-      "bytes": 2434,
-      "sha256": "d4bb5701f1943b89637bec484951807d2be133f1e828046997eb877c4db238da"
+      "bytes": 2456,
+      "sha256": "f424f2dc9750675a0495a7c4903b720f98422b35936ca1afee0e2f28e8d9c937"
     },
     {
       "path": "mujoco_desktop_system/desktop_launcher/README.md",
-      "bytes": 1442,
-      "sha256": "5ebc3e3ad6a0c974ccc05448e3eb9dfc99a73f6179ba5453ac65efc16ce4e41d"
+      "bytes": 1470,
+      "sha256": "c881feae6ccc1d34105bbe27bbaa5e52451253623c02eea677e741611d85f198"
     },
     {
       "path": "mujoco_desktop_system/legacy_segmentation/__init__.py",
@@ -332,8 +416,8 @@
     },
     {
       "path": "mujoco_desktop_system/meshes/bronchtwin.xml",
-      "bytes": 187381,
-      "sha256": "43819b34b289ef2bea983fe9ed14858822d2840a69cbbaa6d4428422939db721"
+      "bytes": 187384,
+      "sha256": "388c7abc90bbd26920d04cc79c4fde0090eb45adb0be400b60838e6c9f6a9823"
     },
     {
       "path": "mujoco_desktop_system/meshes/cable_robot_bronch_final_seg2.xml",
@@ -343,7 +427,7 @@
     {
       "path": "mujoco_desktop_system/meshes/model_manifest.json",
       "bytes": 2643,
-      "sha256": "025893b10bbf80b7ba59f0e42230a23edd9555447f9c3ee280ad6e5ed6a8aabe"
+      "sha256": "454714cb77aa5393e3fbc08b52943de174c9883a8da471be840f82a63fdfe0cf"
     },
     {
       "path": "mujoco_desktop_system/modeling_v2/__init__.py",
@@ -352,8 +436,8 @@
     },
     {
       "path": "mujoco_desktop_system/modeling_v2/engine_identity.py",
-      "bytes": 2521,
-      "sha256": "eb8bfbeb58f68911dea7089826215ecd962e73a6a80564a431b1bce0efbacd1d"
+      "bytes": 3126,
+      "sha256": "c9700ec4efb271472073b5124c56b350b133bb90b0935a23a0f3a4bf02537bf1"
     },
     {
       "path": "mujoco_desktop_system/modeling_v2/legacy_compat.py",
@@ -363,7 +447,7 @@
     {
       "path": "mujoco_desktop_system/modeling_v2/legacy_model_profile.json",
       "bytes": 1075,
-      "sha256": "cdb99b7024bdfb43367a1b12e1396725d9850267ef4bfaa6959839fd2de9891c"
+      "sha256": "42f14b6ba1b67e08a16bd557a10c8b080dfe51b293723cc4f7255688fdb63d1c"
     },
     {
       "path": "mujoco_desktop_system/modeling_v2/manual_bend_response.py",
@@ -372,8 +456,8 @@
     },
     {
       "path": "mujoco_desktop_system/modeling_v2/manual_step_cadence.py",
-      "bytes": 8726,
-      "sha256": "4f6eb5e1684ece8d1b3bb49a8cafcc4206e552ec7c6538651417a8c0f1cd1b9b"
+      "bytes": 9093,
+      "sha256": "e36db7f76260565cdf403ce5b9b5aa26a0ed9bfc038c145a6a4a47d5c5984fed"
     },
     {
       "path": "mujoco_desktop_system/modeling_v2/native_rotation.py",
@@ -451,14 +535,19 @@
       "sha256": "1cc42d561a0761769d30c42859eaebd25ef3e01e9ea27e021f12d397fd0bb5fc"
     },
     {
+      "path": "mujoco_desktop_system/runtime_v2/navigation_runtime.py",
+      "bytes": 4727,
+      "sha256": "5520801cca7837a18619ec5214d60cd2488e45a4e4dc1337e745e8fcf290e41d"
+    },
+    {
       "path": "mujoco_desktop_system/runtime_v2/original_backend.py",
-      "bytes": 13407,
-      "sha256": "467477f19944fca93879d1a3d4e3c33cfe625f707339f65d710e6194a6e1bad5"
+      "bytes": 21750,
+      "sha256": "531c9b57ff002ad0791827f0f10bdc17ac2f3a8fcbee06fe990b2264745c5794"
     },
     {
       "path": "mujoco_desktop_system/runtime_v2/original_ui.py",
-      "bytes": 14248,
-      "sha256": "1dcdc817f16bebafd18e6c23923c2d4d507cfc59d3d933a3f1561ed242e9c0d5"
+      "bytes": 19035,
+      "sha256": "27b6aa92462a55a34250999d5c8a58dde5b80a800ea63eb7452e121631b6907b"
     },
     {
       "path": "mujoco_desktop_system/runtime_v2/protocol.py",
@@ -477,8 +566,8 @@
     },
     {
       "path": "mujoco_desktop_system/runtime_v2/worker.py",
-      "bytes": 9067,
-      "sha256": "a7f3ef75ea72d3041272c1a672de4e86372568183d1d6c60369cb2e50d564820"
+      "bytes": 9174,
+      "sha256": "0b80b5a0a3f5a3f7983bdb33e74eb88c174fcf539fc3afa3ac7685d8633b8cd7"
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/config.json",
@@ -497,8 +586,8 @@
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/coordinated_task_jacobian.py",
-      "bytes": 4499,
-      "sha256": "afeb7894b03a0adcde9eb3c342a05726fbfbfb853873f525c5477efa62902db0"
+      "bytes": 8263,
+      "sha256": "5fc82a948f56ed0e3f78ec11f800790384885cd860fb1fb8d5f6c750a290b46c"
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/navigation_contact_guard.py",
@@ -507,8 +596,13 @@
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/navigation_contact_profile.py",
-      "bytes": 6808,
-      "sha256": "a29f59d2a890d1b425542c3a6e459e7ef1ba8a56137c12566c81e641f6874965"
+      "bytes": 6848,
+      "sha256": "e7c5b407eadf5a9e737aed8178108d712cda8973419640c7992d1528be0634a9"
+    },
+    {
+      "path": "mujoco_desktop_system/two_segment_tdcr_opencr/navigation_response.py",
+      "bytes": 10241,
+      "sha256": "8e44b3c4ee5569adb8b4db09d87c7a6367e448924c19885546423313eb0ea667"
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/passive_joint_control.py",
@@ -522,8 +616,8 @@
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/responsive_contact_control.py",
-      "bytes": 27280,
-      "sha256": "6893b03455d9540b963017581017e80680d314dd1897c607c933da5448fce68c"
+      "bytes": 34667,
+      "sha256": "a9d7911aac5d67e01be0ff39ea6b7fbbbde2fa1cd99a6fbf323dd9e4c08f68fa"
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/section_path_compensation.py",
@@ -547,8 +641,8 @@
     },
     {
       "path": "mujoco_desktop_system/two_segment_tdcr_opencr/tension_aware_task_jacobian.py",
-      "bytes": 7182,
-      "sha256": "aff0f053b518a51c0fb7bb1ca5fc4f61e7d1593f3004af8bdc6935a7471ee213"
+      "bytes": 7749,
+      "sha256": "35b4286e55da9c626aba62c683bcc84d676f8e79713a949f6bfb827217986f34"
     },
     {
       "path": "mujoco_desktop_system/UI/__init__.py",
@@ -572,8 +666,8 @@
     },
     {
       "path": "mujoco_desktop_system/UI/ui_control_center.py",
-      "bytes": 20175,
-      "sha256": "af4dfebbbf66d8cd9b3bbc5d7adc661ec363c5d00dae4c562d06cb628175ce75"
+      "bytes": 20654,
+      "sha256": "38bfba97acb1f34ce35187e93ab1097fb8d3114d3f1ffa9cc1370cc302c1775b"
     },
     {
       "path": "mujoco_desktop_system/window/8700339.rom",
@@ -587,18 +681,18 @@
     },
     {
       "path": "mujoco_desktop_system/window/autonomous_navigation_v2.py",
-      "bytes": 59407,
-      "sha256": "039319514dfe860dfa1e1fa2e79c9d884312637f0bca242f7ef98457482e8b80"
+      "bytes": 59481,
+      "sha256": "02dea67d101219d5e352abfc7e770ff6a0f9e7454ba85263d851cc8468d52b77"
     },
     {
       "path": "mujoco_desktop_system/window/bend_calibration_panel.py",
-      "bytes": 21985,
-      "sha256": "9b27eba63eab75c4350448bbe7abaf956340d970299170fb4c92b3a4a6db8836"
+      "bytes": 27060,
+      "sha256": "ac571cb42885b4f9d64ce50c63f799ff7aacece5fdc61dc0733422335738abda"
     },
     {
       "path": "mujoco_desktop_system/window/bend_calibration_plots.py",
-      "bytes": 7527,
-      "sha256": "03ba95ddcfb921dd78871ecae16b9134e66bee790a4540564ba4f7ad29d787d7"
+      "bytes": 11360,
+      "sha256": "9a832bd74ed14bf059c3e22192a18bc67f56b812340808cadf15296f8ee2aa32"
     },
     {
       "path": "mujoco_desktop_system/window/bend_calibration_workflow.py",
@@ -606,29 +700,19 @@
       "sha256": "ed1f0d0912963949f25dedfa35f3d35f7168eede3036f58b213954e80236c59e"
     },
     {
-      "path": "mujoco_desktop_system/window/calibrate_camera_pose.py",
-      "bytes": 4971,
-      "sha256": "0a59387e95eb0c3c111a7b4a54f67d94ce7a8e05b9cde4228de08fdaca70c19c"
+      "path": "mujoco_desktop_system/window/branch_reach.py",
+      "bytes": 6455,
+      "sha256": "07a2afc02a01feccd08f6bb346e127fa69d3ddc472919c7ca6c4acf0cf2b5abc"
     },
     {
-      "path": "mujoco_desktop_system/window/calibrate_feed_world.py",
-      "bytes": 3353,
-      "sha256": "d5766894c1ba1dfeef76ddc8e6e347b2b0d80b90832465192cac27b5981c7389"
-    },
-    {
-      "path": "mujoco_desktop_system/window/calibrate_rgbd_world_projection.py",
-      "bytes": 5893,
-      "sha256": "c420c3c5c0c580676b0276ac3fe377c817b3dd87f6e2d345f0aa3e4e01b4fcf1"
+      "path": "mujoco_desktop_system/window/bronchial_anatomy.py",
+      "bytes": 11827,
+      "sha256": "5642f94adf326c7450236f22c7dd88ac5cf5af52b6294d8327ff62c60fe06aef"
     },
     {
       "path": "mujoco_desktop_system/window/camera_display.py",
-      "bytes": 3428,
-      "sha256": "6f092173c2b6a398a2e882c36a475cca51c2f471a2b9c337b3ad8917281603e0"
-    },
-    {
-      "path": "mujoco_desktop_system/window/capture_sync_reference.py",
-      "bytes": 2072,
-      "sha256": "2e48a40234c8870683a138f45830fffd9d072b17c7ad3856641cffc06b0f4948"
+      "bytes": 10853,
+      "sha256": "5e6dc6b79f348584c29d7ae1a127b6de2e48c9e7c825da6e4bf8f9f0272ff63d"
     },
     {
       "path": "mujoco_desktop_system/window/closed_loop_navigation.py",
@@ -662,8 +746,8 @@
     },
     {
       "path": "mujoco_desktop_system/window/coordinated_velocity_navigation.py",
-      "bytes": 10622,
-      "sha256": "34fee7bfc5ef4dc232e6e959356a4a0d765a48dae13d4b48ea8af42e913e312c"
+      "bytes": 15559,
+      "sha256": "cb1cfdd79ec5b1e020a0a3e053313fffa00a9888e58ec09a0cd912f657f4ddea"
     },
     {
       "path": "mujoco_desktop_system/window/curvature_speed_plan.py",
@@ -671,14 +755,9 @@
       "sha256": "26183ffac5ba1d9ec112a87656e4ba1d08369f5cdf10cecedfd70feccbc40a88"
     },
     {
-      "path": "mujoco_desktop_system/window/diagnose_sync_freshness.py",
-      "bytes": 2426,
-      "sha256": "8a3408abe2cc7031e4b39e53ae39dd6738319690b46b598f85d622d06e336622"
-    },
-    {
       "path": "mujoco_desktop_system/window/dual_camera_recording.py",
-      "bytes": 16362,
-      "sha256": "3a251076ddbea8e3c7089c74225c39daf6ac16371a444ce5a256856e96e9ad03"
+      "bytes": 21129,
+      "sha256": "bc1731771df9502a08333fc275733485714c29b50fc83575f9b15513f376765b"
     },
     {
       "path": "mujoco_desktop_system/window/endoscope_camera.py",
@@ -692,8 +771,8 @@
     },
     {
       "path": "mujoco_desktop_system/window/endpoint_contact_settling.py",
-      "bytes": 1175,
-      "sha256": "3cb5583f36da0a383a567ec1a3c4791eaa1c914a87f96fd4a717c263051e0f51"
+      "bytes": 4271,
+      "sha256": "1208d7e2fc53b9fd0d327b595909c2ee57235a4b13d867746ab5f890873e9697"
     },
     {
       "path": "mujoco_desktop_system/window/experiment_reproduction.py",
@@ -711,11 +790,6 @@
       "sha256": "1bd07bd636d0e35db5f013f5f7ce32babae446ba73cf7be3cda600c419b64a1d"
     },
     {
-      "path": "mujoco_desktop_system/window/fit_live_motor_response.py",
-      "bytes": 6424,
-      "sha256": "5bbd782ac6e48ee8307a32781587fe33bf1026415b3d2ce940ed6ebe0b808e84"
-    },
-    {
       "path": "mujoco_desktop_system/window/geometric_cc_feedforward.py",
       "bytes": 16485,
       "sha256": "fa9859d036f0b77e6b504b4e7e0ee3ad52375b1bf14106576d6d7979c58e9802"
@@ -727,8 +801,8 @@
     },
     {
       "path": "mujoco_desktop_system/window/hardware_window.py",
-      "bytes": 99464,
-      "sha256": "d65097c5987207639bffe755cef4ffec84f6e3a37e1863dc0a21c34455da543f"
+      "bytes": 99901,
+      "sha256": "43ecfa118f48828e3503566dcd63faad4d5644e2e488f99f3551b09efbaaa133"
     },
     {
       "path": "mujoco_desktop_system/window/lumen_clearance.py",
@@ -747,8 +821,8 @@
     },
     {
       "path": "mujoco_desktop_system/window/motor_command_plot.py",
-      "bytes": 10668,
-      "sha256": "214a94258b30b9718c8bba5237d7018c240f07f82a77cd80971afeccfb436b5e"
+      "bytes": 20992,
+      "sha256": "d0491c3f757dfeb7fb846403554344c7b7018cd853cc99f4aa8d9e445b397f24"
     },
     {
       "path": "mujoco_desktop_system/window/motor_command_signals.py",
@@ -777,8 +851,8 @@
     },
     {
       "path": "mujoco_desktop_system/window/navigation_workspace_ui.py",
-      "bytes": 23397,
-      "sha256": "445e23f11140a7002708697424f657a547ce17b2ad0e8dbc0bc16a7cf936039b"
+      "bytes": 32681,
+      "sha256": "5dbfc07bf84781e7fb3d76cd927adc29d1abf10e2e530e01a81e2d9831c9ac1c"
     },
     {
       "path": "mujoco_desktop_system/window/ndi_source.py",
@@ -821,9 +895,9 @@
       "sha256": "79881e6460107416903918d7949473e80b504537dc82f5f46ca292e196cc997a"
     },
     {
-      "path": "mujoco_desktop_system/window/probe_sync_controller.py",
-      "bytes": 5439,
-      "sha256": "e25734d2a19f25dc96b0a471af1c8e4b2859502bc4a6cbdedd49e0322e676df2"
+      "path": "mujoco_desktop_system/window/progress_navigation.py",
+      "bytes": 26109,
+      "sha256": "8e5f36169c2359b8019040b5f730f7f5c1bc9ebdbf7fe00111961badf5a46dbe"
     },
     {
       "path": "mujoco_desktop_system/window/real_axis_feedback.py",
@@ -862,28 +936,28 @@
     },
     {
       "path": "mujoco_desktop_system/window/sim_real_sync_mixin.py",
-      "bytes": 46740,
-      "sha256": "0ea459f6b8667700a8944df943f6b5d4eea4c1c61d0d126d0c1ababcab0e1906"
+      "bytes": 53804,
+      "sha256": "c90bf902c9118b671718ff2f487dafb1ed1aa0132529d4d2900f2c618ce853d5"
     },
     {
       "path": "mujoco_desktop_system/window/simulation_automation_mixin.py",
-      "bytes": 228628,
-      "sha256": "524180a6b454975a627adc8a963b855891ca979989ff6e780a5d60daae72283d"
+      "bytes": 240322,
+      "sha256": "c86b55fc4aa59add874914bbd7f0bf45acddbb0c82dbf023da8426d68168695e"
     },
     {
       "path": "mujoco_desktop_system/window/simulation_runtime_mixin.py",
-      "bytes": 34539,
-      "sha256": "facc1069e653a0babcc4cfee3fa9434874e0692499420defeb584d52278c10cb"
+      "bytes": 35579,
+      "sha256": "4c8e5c5e5f43daaa503a739d257f3cb0373897126828f3d4d26c1db3180344d2"
     },
     {
       "path": "mujoco_desktop_system/window/simulation_window.py",
-      "bytes": 245570,
-      "sha256": "e5d647d553e602cc5dff3b26600cd2a727882699e4d967b16893cafe30d5ecd7"
+      "bytes": 286897,
+      "sha256": "f633101e674c0d3f41a1478deaf599925f74c7992bede6296aca9356d6c77cd1"
     },
     {
       "path": "mujoco_desktop_system/window/sync_workspace_ui.py",
-      "bytes": 2914,
-      "sha256": "ee7a04f3287063fba999a35d9ce67d6c2b2980ac042969ca31876d16a548e8ab"
+      "bytes": 4395,
+      "sha256": "39fc2020fbe9d54e1e0e89790895c47f37349a68d4e5e3260011e47235fc6079"
     },
     {
       "path": "mujoco_desktop_system/window/task_space_navigation.py",
@@ -896,6 +970,11 @@
       "sha256": "88c45d0420016f8d34aa99ea0ae449dd83fd1cba638508e3899e9c88545b63b2"
     },
     {
+      "path": "mujoco_desktop_system/window/tendon_reentry.py",
+      "bytes": 2586,
+      "sha256": "247305f5d1ac06b47046a58ed16133b7aada35b561d4b72077ebfd707408de33"
+    },
+    {
       "path": "mujoco_desktop_system/window/tension_shape_navigation.py",
       "bytes": 579,
       "sha256": "da96556b3f0681f0242388b5416c68e2d5e80e55c17434b4245567007cb22ae7"
@@ -904,11 +983,6 @@
       "path": "mujoco_desktop_system/window/trio_connection.py",
       "bytes": 665,
       "sha256": "f5d3c2c6335eac153065a81c84d5ef44ec510ea82077c601e881bcf23f83aa4d"
-    },
-    {
-      "path": "mujoco_desktop_system/window/update_camera_registration.py",
-      "bytes": 5661,
-      "sha256": "8a008a05f63ae5f8f539d705802528e679d043224aa958a9b7660f780d911aa4"
     },
     {
       "path": "mujoco_desktop_system/window/virtual_joystick.py",
@@ -931,6 +1005,21 @@
       "sha256": "0f5d9f9336d498c89c097444117b8d669ecfcc6d6ff36e14f818c8c60d75c39a"
     },
     {
+      "path": "mujoco_desktop_system/window/workbench_components.py",
+      "bytes": 58380,
+      "sha256": "f30c89ef3fdf577d7099322e6edc5c7c1271f3249dc70deec88fb433f1ff37bc"
+    },
+    {
+      "path": "mujoco_desktop_system/window/workbench_i18n.py",
+      "bytes": 23718,
+      "sha256": "fd4a608d2a2c58bd0ec509046b0ae2f8c8a8a1ba2d17e1630873ae6eaba8d6d3"
+    },
+    {
+      "path": "mujoco_desktop_system/window/workbench_style.py",
+      "bytes": 40334,
+      "sha256": "702f912dc618a9af0ed96ce3349d78f5f6f283de9c6d9fbc089a0b38e1cbd1b8"
+    },
+    {
       "path": "mujoco_desktop_system/window/支气管.stl",
       "bytes": 40106184,
       "sha256": "5764885a4917daad8b86e16f33d8d753d35bf29fd9da2c510ccdc42ef29200ee"
@@ -942,8 +1031,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 9812,
-      "sha256": "4100fdf9f1d7cd3a5750fbd41a06728defa4e3aede0994b378408d84378cd4a4"
+      "bytes": 5606,
+      "sha256": "c39358693a51e2fe5d6edf91e311482729bba570601396945e5211eb78a05aa7"
     },
     {
       "path": "requirements-ai.txt",
@@ -1571,105 +1660,34 @@
       "sha256": "80e78eb4db95674eb2b1d70077b201d03279eb1590112cb74a39a0e822b8498e"
     },
     {
+      "path": "runtime/engine/source/LICENSE",
+      "bytes": 11560,
+      "sha256": "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5"
+    },
+    {
+      "path": "runtime/engine/source/mujoco_v1.patch",
+      "bytes": 43658,
+      "sha256": "7fe538fdc9bab90092a272da3e8543b277734c58809ca19b22e77869cf0ea552"
+    },
+    {
+      "path": "runtime/engine/source/source_manifest.json",
+      "bytes": 4974,
+      "sha256": "5762cfcd5b5fadbbac8f4979443780ccd6d900994941a58952df9b00fd6e6526"
+    },
+    {
       "path": "setup.ps1",
       "bytes": 1927,
       "sha256": "45fe6a2f5f440ce0a62e190ed75d77541e69e820202c22feb433bf99f6af39e0"
     },
     {
-      "path": "tests/check_contact_gui.py",
-      "bytes": 9303,
-      "sha256": "efa74371f2fee81a1771aa743f41199afd9f08ed8f73d2c736b1761f0b8b40e6"
-    },
-    {
-      "path": "tests/check_gui.py",
-      "bytes": 11281,
-      "sha256": "ea86fed6a20f76f61a08fe305e40d7044e1936e468c5ce14fcd5bd0377f06501"
-    },
-    {
-      "path": "tests/check_workbench.py",
-      "bytes": 2686,
-      "sha256": "629025eddefdb9feb869648d6a9e685fa62007cf45f25960d7555dadd325c1b9"
-    },
-    {
-      "path": "tests/test_camera_display.py",
-      "bytes": 3313,
-      "sha256": "1043094fa75c3ffca4988c418dbf496fd99ea2ad3b12bcaaa75ec4a19ef2cebd"
-    },
-    {
-      "path": "tests/test_contact_cadence.py",
-      "bytes": 6679,
-      "sha256": "a9091160d1e37620b6e0e583f975653fd43c8753323b05cae594274c5caa9af8"
-    },
-    {
-      "path": "tests/test_controls.py",
-      "bytes": 4552,
-      "sha256": "b17bdaae8c178f8acbb637012d7c0cc0ecbdacf57a234244f8052f0f8221d7d1"
-    },
-    {
-      "path": "tests/test_frame_channel.py",
-      "bytes": 4743,
-      "sha256": "f19365d49bc8be5647e293eda6ba151202dd18a251c0e98376f5ca770708754e"
-    },
-    {
-      "path": "tests/test_gym_view.py",
-      "bytes": 5096,
-      "sha256": "dc7e56e866e4df59c8d64b6ff3972f8f90d1b50f9f68339d45d63f6f5ea2f0d5"
-    },
-    {
-      "path": "tests/test_manual_return_gate.py",
-      "bytes": 4949,
-      "sha256": "37bbb75b835145ae46a63d9908d7bb6d9dd9bdec3bdae78c06e97f48fd92d379"
-    },
-    {
-      "path": "tests/test_manual_return_response.py",
-      "bytes": 4867,
-      "sha256": "2a18d5515c37a54868558afb603787b3fcae74f2313cdcbcafc630ea6c360e7a"
-    },
-    {
-      "path": "tests/test_preserved_features.py",
-      "bytes": 17399,
-      "sha256": "1499481cd3d90d324c40e84af1926744fbbc66ef360fb7fa9b34e31a20e07119"
-    },
-    {
-      "path": "tests/test_recording_contract.py",
-      "bytes": 5731,
-      "sha256": "8d327d32568ef603ba4ce51ab1f13de5baec9f233db46fd8587c2f89c4fb3f7b"
-    },
-    {
-      "path": "tests/test_return_dynamics.py",
-      "bytes": 3590,
-      "sha256": "e8ea3cd0cdf470b66d12f63183391c4add686c52d1336f3504fbdee2a896b7ca"
-    },
-    {
-      "path": "tests/test_tendon_force_allocation.py",
-      "bytes": 6851,
-      "sha256": "71de93aafbfb7172a33261fda7856fa4a90d816b8f47b72fbd4624981ec65c7b"
-    },
-    {
-      "path": "tools/benchmark_contact.py",
-      "bytes": 6577,
-      "sha256": "7db933f3fcad6ae9ccdd41258eae62f7cc7354999a4cddb534b3c40fee08826c"
-    },
-    {
-      "path": "tools/benchmark_mucosa.py",
-      "bytes": 10311,
-      "sha256": "d519c6ec7d5007299de5af095d1008fc2d5d60dfa5c9f3b574484483df4e4f6d"
-    },
-    {
-      "path": "tools/benchmark_return.py",
-      "bytes": 8103,
-      "sha256": "a7221d4df399088e1c906ecedfa871db04e5d69c4e0d15122d4f000b8879cfc9"
-    },
-    {
-      "path": "tools/build_collision_mesh.py",
-      "bytes": 10385,
-      "sha256": "ead31eea85f5208de3c2ac84750294953ebc8f13d5d093d5841c1468fde380e3"
+      "path": "tools/install_linux_engine.py",
+      "bytes": 3561,
+      "sha256": "67ab99c71bf9bef932d8a1e30aadc5187d6529a17793e2a70219ff942536aff5"
     },
     {
       "path": "VERSION",
       "bytes": 7,
       "sha256": "3d097c315a1c543040f548da4c7051265e94c77211a2411ced1d4621344270de"
     }
-  ],
-  "contact_performance_report": "docs/contact_performance.md"
+  ]
 }

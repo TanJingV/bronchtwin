@@ -1,8 +1,9 @@
-"""Experimental joint bend/feed resolved-rate tracking, never a pose override.
+"""Original V1 joint bend/feed policy with directional contact and endpoint braking.
 
-Existing path association, waypoint semantics, force servo and outlet monitor
-are retained. A five-input bounded velocity solve replaces independent bend
-position chasing and feed scheduling. Requires physical branch validation.
+The V1 path, tip pose and body-shape objectives are preserved. Fusion speed
+metadata limits insertion without imposing a fixed velocity. Model materials,
+physical limits and integration cadence are owned by the unchanged runtime.
+Deep-branch arrival remains subject to physical validation.
 """
 import math
 from dataclasses import dataclass
@@ -12,14 +13,56 @@ from closed_loop_navigation import ClosedLoopNavigator
 from task_space_navigation import TaskSpaceFeedbackConfig, TaskSpaceNavigator
 from window_progress_navigation import NetProgressWindow
 
+# Frozen original V1 policy; dynamics and model parameters are not modified here.
+V1_SOURCE_SHA256 = '34fee7bfc5ef4dc232e6e959356a4a0d765a48dae13d4b48ea8af42e913e312c'
+NAVIGATION_STRATEGY = 'v1_adapted'
+
 
 @dataclass
 class CoordinatedVelocityFeedbackConfig(TaskSpaceFeedbackConfig):
     turn_min_speed_ratio: float = .35
     lateral_acceleration_mm_s2: float = 30.
     terminal_capture_mm: float = 8.
+    contact_speed_mm_s: float = 8.
+    contact_bend_start_deg: float = 45.
+    contact_bend_full_deg: float = 60.
     # Kept experimental: the four-route comparison made final capture slower.
     progress_supervision_enabled: bool = False
+
+
+def contact_feed_limit(observation, contact, cruise, config, motor, motor_map,
+                       *, heading_deg=0., curve_phase='straight'):
+    """A wall touch alone does not brake tangential insertion.
+
+    Use measured section bends and loaded wall-normal alignment. The old load
+    limit gradually engages for large bends or frontal obstruction. These are
+    control thresholds, not calibrated tissue force limits.
+    """
+    force = max(0., float(contact.get('normal_force_n', 0.)))
+    loaded = force > 0. or int(contact.get('contact_count', 0)) > 0
+    bends = observation.get('section_bend_deg')
+    if bends is None:
+        # Older/custom observation adapters can still use commanded section
+        # bends; distal motor travel alone includes proximal compensation.
+        bends = 160.*np.linalg.norm([motor[0], motor[1]-motor_map@motor[0]], axis=1)
+    bend = float(np.max(np.abs(bends)))
+    wall = (observation.get('tendon_response') or {}).get('wall_response') or {}
+    alignment = float(wall.get('max_axial_normal_alignment', 0.))
+    bend_weight = np.clip((bend-config.contact_bend_start_deg)/max(
+        1., config.contact_bend_full_deg-config.contact_bend_start_deg), 0., 1.)
+    frontal_weight = np.clip((alignment-.5)/.35, 0., 1.)
+    heading_weight = np.clip((abs(heading_deg)-15.)/15., 0., 1.)
+    approaching_turn = curve_phase != 'straight'
+    weight = float(max(bend_weight, frontal_weight, heading_weight,
+                       float(approaching_turn))) if loaded else 0.
+    guarded = min(cruise*float(np.clip(1.-force/9., 0., 1.)),
+                  max(0., config.contact_speed_mm_s))
+    cap = cruise+weight*(guarded-cruise)
+    mode = ('clear' if not loaded else 'sliding' if weight == 0. else
+            'turning_contact' if approaching_turn or heading_weight >= max(bend_weight, frontal_weight)
+            else 'frontal_contact' if frontal_weight >= bend_weight else 'bent_contact')
+    return cap, dict(mode=mode, braking_weight=weight, section_bend_deg=list(map(float, bends)),
+                     max_axial_normal_alignment=alignment)
 
 
 def bounded_velocity_solve(matrix, target, motor_rate_limits, feed_maximum,
@@ -69,10 +112,12 @@ class CoordinatedVelocityNavigator(TaskSpaceNavigator):
         before = self.motor.copy()
         prior = self.navigator.previous_command.copy()
         speed_before = self.speed
+        adaptive_feed = feed_reference is not None and feed_reference.get('source') == 'simulation_adaptive'
+        external_feed = feed_reference is not None and not adaptive_feed
         # Only association/gate/curvature/rate metadata from the old tracker.
         action = ClosedLoopNavigator.compute(self, position, rotation, target_index,
             point_threshold, centerline_tolerance, max_step, speed_scale,
-            control_time_s, feed_reference, **kwargs)
+            control_time_s, None if adaptive_feed else feed_reference, **kwargs)
         obs = self.task_observation
         if action is None or cached or obs is None:
             return action
@@ -103,8 +148,10 @@ class CoordinatedVelocityNavigator(TaskSpaceNavigator):
                 self.realized_feed_limit_mm_s = nominal
             self.realized_feed_limit_mm_s += self.dt/(.15+self.dt)*(cap-self.realized_feed_limit_mm_s)
             nominal = min(nominal, self.realized_feed_limit_mm_s)
-        if feed_reference is not None:
+        if external_feed:
             nominal = float(feed_reference['speed_mm_s'])
+        elif adaptive_feed:
+            nominal = min(nominal, max(0., float(feed_reference['speed_mm_s'])))
         terminal = remaining < self.feedback.terminal_capture_mm
         target = self.path[-1] if terminal else self.point(s)
         correction = rotation.T@(target-p)
@@ -135,11 +182,29 @@ class CoordinatedVelocityNavigator(TaskSpaceNavigator):
         cfg = self.feedback
         rates = np.r_[np.repeat(cfg.max_bend_rate_deg_s/160., 2),
                       np.repeat(cfg.distal_bend_rate_deg_s/160., 2)]
+        feed_cap = nominal
         minimum = min(cfg.min_forward_speed_mm_s, nominal)
-        if feed_reference is not None:
+        feed_limits = {}
+        contact_motion = None
+        if adaptive_feed:
+            contact = feed_reference.get('contact') or {}
+            cruise = max(0., float(feed_reference['speed_mm_s']))
+            contact_cap, contact_motion = contact_feed_limit(
+                obs, contact, cruise, cfg, before, self.motor_map,
+                heading_deg=math.degrees(angle), curve_phase=action.get('curvature_speed_phase', 'straight'))
+            distance = float(np.linalg.norm(self.path[-1]-p))
+            # Leave forward authority inside the 2 mm capture circle; the
+            # existing settler owns actual stopping and completion evidence.
+            braking_offset = min(1., point_threshold*.5)
+            feed_limits = dict(curve=nominal,
+                contact=contact_cap,
+                endpoint=min(cruise, 2.*max(0., distance-braking_offset)))
+            feed_cap = min(feed_limits.values())
+            minimum = 0. if contact_motion['braking_weight'] > 0. else min(minimum, feed_cap)
+        elif external_feed:
             minimum = nominal
         command, diagnostic = bounded_velocity_solve(np.vstack(matrices), np.concatenate(targets),
-            rates, nominal, minimum)
+            rates, feed_cap, minimum)
         proposal = self._limit_sections(before+command[:4].reshape(2, 2)*self.dt, self.section_bend_limit)
         delta = proposal-before
         sections = np.array([delta[0], delta[1]-self.motor_map@delta[0]])
@@ -150,13 +215,17 @@ class CoordinatedVelocityNavigator(TaskSpaceNavigator):
         delta *= scale; sections *= scale
         self.motor = before+delta
         desired_feed = max(minimum, command[4]*scale)
-        if feed_reference is not None:
+        if external_feed:
             desired_feed = nominal
-        acceleration = cfg.acceleration_mm_s2 if feed_reference is None else feed_reference['acceleration_mm_s2']
-        deceleration = cfg.deceleration_mm_s2 if feed_reference is None else feed_reference['deceleration_mm_s2']
+        acceleration = feed_reference['acceleration_mm_s2'] if external_feed else cfg.acceleration_mm_s2
+        deceleration = feed_reference['deceleration_mm_s2'] if external_feed else cfg.deceleration_mm_s2
         self.speed = float(np.clip(desired_feed,
             speed_before-deceleration*self.dt, speed_before+acceleration*self.dt))
         self.speed = max(0., self.speed)
+        if adaptive_feed:
+            # The measured-load and endpoint bounds apply to the dispatched
+            # command too; acceleration limiting must not undo an overload stop.
+            self.speed = min(self.speed, feed_cap)
         actual = np.r_[self.motor[0], self.motor[1]-self.motor_map@self.motor[0]]
         nav = self.navigator
         nav.proximal, nav.distal = actual[:2].copy(), actual[2:].copy()
@@ -171,6 +240,17 @@ class CoordinatedVelocityNavigator(TaskSpaceNavigator):
             velocity_solver=diagnostic, predicted_input_rates=command.tolist(),
             net_progress_window=progress_evidence, realized_feed_limit_mm_s=self.realized_feed_limit_mm_s,
             tendon_response=obs.get('tendon_response'))
+        if adaptive_feed:
+            action.update(feed_speed_source='simulation_v1',
+                navigation_strategy=NAVIGATION_STRATEGY,
+                navigation_strategy_source_sha256=V1_SOURCE_SHA256,
+                feed_speed_limits_mm_s=feed_limits,
+                contact_motion=contact_motion,
+                feed_limiting_reason=min(feed_limits, key=feed_limits.get),
+                terminal_position_control=terminal,
+                applied_input_rates=np.r_[delta.ravel()/self.dt, self.speed].tolist(),
+                curve_speed_limit_mm_s=feed_limits['curve'],
+                endpoint_speed_limit_mm_s=feed_limits['endpoint'])
         self.coordinated_progress_state['previous_command_mm_s'] = self.speed
         self.last_action = dict(action)
         return action

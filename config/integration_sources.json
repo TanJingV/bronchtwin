@@ -1,6 +1,30 @@
 {
-  "platform": "E:\\PHD\\Laboratory\\feibu\\mujoco_desktop_system_v1",
-  "blender": "E:\\PHD\\Laboratory\\feibu\\bronchoscope_blender_sim_20261114\\bronchoscope_blender_sim\\blender_live",
-  "date": "2026-11-17",
-  "originals_modified": false
+  "platform": "mujoco_desktop_system_v1",
+  "blender": "bronchoscope_blender_sim/blender_live",
+  "date": "2026-11-27",
+  "originals_modified": false,
+  "navigation": {
+    "migration_date": "2026-11-20",
+    "source": "mujoco_desktop_system/window/coordinated_velocity_navigation.py",
+    "source_sha256": "34fee7bfc5ef4dc232e6e959356a4a0d765a48dae13d4b48ea8af42e913e312c",
+    "strategy": "v1_progress_terminal_projected_reach",
+    "physics_profile_imported": false,
+    "navigation_timestep_s": 0.002,
+    "operator_materials_and_joint_limits_preserved": true,
+    "contact_numerics": {
+      "date": "2026-11-20",
+      "cg_tolerance": 1e-14,
+      "iteration_limit_changed": false,
+      "newton_after_iteration_limit_s": 0.1,
+      "clear_contact_restore_s": 0.1,
+      "materials_contact_parameters_and_force_limits_changed": false
+    },
+    "current_adaptation": {
+      "date": "2026-11-24",
+      "controller": "mujoco_desktop_system/window/branch_reach.py",
+      "scope": "fusion_simulation_only",
+      "physical_parameters_changed": false,
+      "simulation_budget_s": 180
+    }
+  }
 }

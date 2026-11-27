@@ -167,7 +167,7 @@
                                                         <geom name="smooth_collision_cable_stiffG20" size="0.00175 0.0108333" pos="0.0108333 0 0" quat="0.707107 0 -0.707107 0" type="capsule" contype="1" conaffinity="0" condim="1" group="5" friction="0 0 0" solref="0.002 1" solimp="0.95 0.99 0.001" margin="0.00015" mass="0" rgba="0.1 0.8 1 0" />
                                                         <geom name="smooth_collision_cable_stiffG20__core" size="0.00175 0.0108333" pos="0.0108333 0 0" quat="0.707107 0 -0.707107 0" type="cylinder" contype="1" conaffinity="0" condim="1" group="5" friction="0 0 0" solref="0.002 1" solimp="0.95 0.99 0.001" margin="0.00015" mass="0" rgba="0.1 0.8 1 0" />
                                                         <body name="cable_stiffB_21" pos="0.0216667 0 0">
-                                                          <joint name="cable_stiffJ_21" pos="0 0 0" type="ball" group="3" stiffness="240" limited="true" range="0 0.0349065850399" armature="0.01" damping="8" />
+                                                          <joint name="cable_stiffJ_21" pos="0 0 0" type="ball" group="3" stiffness="0.3" limited="true" range="0 0.3490658503988659" armature="0.01" damping="8" />
                                                           <geom name="cable_stiffG21" size="0.00175 0.0108333" pos="0.0108333 0 0" quat="0.707107 0 -0.707107 0" type="cylinder" contype="0" conaffinity="0" condim="1" friction="0.3 0.001" solref="0.0004" solimp="0.9999 0.9999 0.0001" margin="0.0003" mass="0.0001" rgba="0.8 0.2 0.1 1" />
                                                           <geom name="smooth_collision_cable_stiffG21" size="0.00175 0.0108333" pos="0.0108333 0 0" quat="0.707107 0 -0.707107 0" type="capsule" contype="1" conaffinity="0" condim="1" group="5" friction="0 0 0" solref="0.002 1" solimp="0.95 0.99 0.001" margin="0.00015" mass="0" rgba="0.1 0.8 1 0" />
                                                           <geom name="smooth_collision_cable_stiffG21__core" size="0.00175 0.0108333" pos="0.0108333 0 0" quat="0.707107 0 -0.707107 0" type="cylinder" contype="1" conaffinity="0" condim="1" group="5" friction="0 0 0" solref="0.002 1" solimp="0.95 0.99 0.001" margin="0.00015" mass="0" rgba="0.1 0.8 1 0" />
@@ -1128,12 +1128,12 @@
   </tendon>
   <actuator>
     <general name="act_slid_M" joint="slid_M" ctrlrange="0 0.577" forcelimited="true" forcerange="-250 500" biastype="affine" gainprm="333333.3333333333" biasprm="0 -333333.3333333333 -360" />
-    <general name="act_t1" tendon="tendon1" ctrlrange="0.0226895 0.0313005" forcelimited="true" forcerange="-15 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
-    <general name="act_t2" tendon="tendon2" ctrlrange="0.0226895 0.0313005" forcelimited="true" forcerange="-15 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
-    <general name="act_t3" tendon="tendon3" ctrlrange="0.0226895 0.0313005" forcelimited="true" forcerange="-15 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
-    <general name="act_t4" tendon="tendon4" ctrlrange="0.045389 0.062601" forcelimited="true" forcerange="-15 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
-    <general name="act_t5" tendon="tendon5" ctrlrange="0.045389 0.062601" forcelimited="true" forcerange="-15 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
-    <general name="act_t6" tendon="tendon6" ctrlrange="0.045389 0.062601" forcelimited="true" forcerange="-15 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
+    <general name="act_t1" tendon="tendon1" ctrlrange="0.0226895 0.0313005" forcelimited="true" forcerange="-30 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
+    <general name="act_t2" tendon="tendon2" ctrlrange="0.0226895 0.0313005" forcelimited="true" forcerange="-30 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
+    <general name="act_t3" tendon="tendon3" ctrlrange="0.0226895 0.0313005" forcelimited="true" forcerange="-30 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
+    <general name="act_t4" tendon="tendon4" ctrlrange="0.045389 0.062601" forcelimited="true" forcerange="-30 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
+    <general name="act_t5" tendon="tendon5" ctrlrange="0.045389 0.062601" forcelimited="true" forcerange="-30 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
+    <general name="act_t6" tendon="tendon6" ctrlrange="0.045389 0.062601" forcelimited="true" forcerange="-30 0" biastype="affine" gainprm="30000" biasprm="0 -30000 -0.5" />
   </actuator>
   <sensor>
     <framepos objtype="site" objname="tip_center" name="tip_position" />

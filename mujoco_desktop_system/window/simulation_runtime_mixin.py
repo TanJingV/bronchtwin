@@ -17,33 +17,37 @@ def bind_runtime_globals(namespace):
 
 class SimulationRuntimeMixin:
     def _add_simulation_reset_control(self, layout):
-        group = QtWidgets.QGroupBox("仿真环境")
-        group.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
-        controls = QtWidgets.QVBoxLayout(group)
-        self.sim_reset_btn = QtWidgets.QPushButton("仿真复位")
-        self.sim_reset_btn.setMinimumHeight(38)
+        from workbench_i18n import tr
+        self.breathing_settings_panel = QtWidgets.QFrame()
+        self.breathing_settings_panel.setObjectName("glassCard")
+        self.breathing_settings_panel.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum
+        )
+        details = QtWidgets.QVBoxLayout(self.breathing_settings_panel)
+        details.setContentsMargins(14, 10, 14, 10)
+        details.setSpacing(8)
+        self.breathing_settings_panel.hide()
+
+        top_row = QtWidgets.QHBoxLayout()
+        top_row.setSpacing(10)
+        self.breathing_toggle = QtWidgets.QCheckBox(tr("breath_enable"))
+        self.breathing_toggle.setChecked(True)
+        top_row.addWidget(self.breathing_toggle, 1)
+        self.sim_reset_btn = QtWidgets.QPushButton(tr("sim_reset"))
+        self.sim_reset_btn.setObjectName("chipButton")
         self.sim_reset_btn.setToolTip("停止当前导航，将仿真机器人的进给、弯曲和整体位姿恢复到初始状态。")
         self.sim_reset_btn.setEnabled(bool(getattr(self, 'is_simulation_mode', False)
                                           and getattr(self, 'mujoco_simulator', None) is not None))
         self.sim_reset_btn.clicked.connect(self.reset_simulation_environment)
-        controls.addWidget(self.sim_reset_btn)
-        self.breathing_toggle = QtWidgets.QCheckBox("启用肺部呼吸运动")
-        self.breathing_toggle.setChecked(True)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(self.breathing_toggle, 1)
-        self.breathing_settings_button = QtWidgets.QPushButton("展开参数")
-        self.breathing_settings_button.setCheckable(True)
-        row.addWidget(self.breathing_settings_button)
-        controls.addLayout(row)
-        self.breathing_settings_panel = QtWidgets.QWidget(group)
-        self.breathing_settings_panel.setSizePolicy(QtWidgets.QSizePolicy.Preferred,
-                                                   QtWidgets.QSizePolicy.Maximum)
-        details = QtWidgets.QVBoxLayout(self.breathing_settings_panel)
-        details.setContentsMargins(0, 0, 0, 0)
-        self.breathing_settings_panel.hide()
-        self.breathing_settings_button.toggled.connect(self.breathing_settings_panel.setVisible)
-        self.breathing_settings_button.toggled.connect(
-            lambda checked: self.breathing_settings_button.setText("收起参数" if checked else "展开参数"))
+        top_row.addWidget(self.sim_reset_btn)
+        details.addLayout(top_row)
+
+        if hasattr(self, 'breathing_settings_button'):
+            self.breathing_settings_button.toggled.connect(self.breathing_settings_panel.setVisible)
+            self.breathing_settings_button.toggled.connect(
+                lambda checked: self.breathing_settings_button.setText(
+                    ("▾ " + tr("collapse_params")) if checked else ("▸ " + tr("expand_params"))
+                ))
         form = QtWidgets.QFormLayout()
         form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
@@ -69,21 +73,22 @@ class SimulationRuntimeMixin:
             spin.setSingleStep(.5)
             spin.setSuffix(suffix)
             spin.setValue(value)
-            spin.setMinimumHeight(32)
+            spin.setMinimumHeight(28)
             spin.valueChanged.connect(self._apply_lung_breathing_settings)
             self.breathing_widgets[key] = spin
             form.addRow(label, spin)
         details.addLayout(form)
         hint = QtWidgets.QLabel("导航时呼吸与机器人共用物理时钟；15 次/分对应 4 秒仿真时间。实时呼吸演示仅用于观察。")
+        hint.setObjectName("parameterHint")
         hint.setWordWrap(True)
         details.addWidget(hint)
         self.sim_clock_status = QtWidgets.QLabel('仿真速度：等待运行')
+        self.sim_clock_status.setObjectName("quietStatus")
         self.sim_clock_status.setWordWrap(True)
         details.addWidget(self.sim_clock_status)
-        controls.addWidget(self.breathing_settings_panel)
         self.breathing_toggle.toggled.connect(self._apply_lung_breathing_settings)
         self._sync_lung_breathing_controls()
-        layout.addWidget(group)
+        layout.addWidget(self.breathing_settings_panel)
 
     def _sync_lung_breathing_controls(self):
         sim = getattr(self, 'mujoco_simulator', None)
@@ -95,6 +100,8 @@ class SimulationRuntimeMixin:
         self.breathing_clock_combo.setEnabled(available and getattr(self, 'auto_nav_state', '') not in ('running', 'paused'))
         for spin in self.breathing_widgets.values():
             spin.setEnabled(available)
+        if hasattr(self, 'instrument_top_bar'):
+            self.instrument_top_bar.sync_breathing(self.breathing_toggle.isChecked(), available)
         if available:
             self._apply_lung_breathing_settings()
 
@@ -286,6 +293,14 @@ class SimulationRuntimeMixin:
                 self.ndi_connect_button.setEnabled(False)
                 self.comComboBox.setEnabled(False)
                 self.camera_combo.setEnabled(False)
+                if hasattr(self, 'video_timer'):
+                    self.video_timer.stop()
+                if getattr(self, 'cap', None) is not None:
+                    try:
+                        self.cap.release()
+                    except Exception:
+                        pass
+                    self.cap = None
                 self.actual_view.setText("MuJoCo 仿真模式\ntip_camera 数据流已启用")
                 self.sim_control_combo.setEnabled(True)
                 self.gamepad_connect_btn.setEnabled(True)
@@ -339,8 +354,10 @@ class SimulationRuntimeMixin:
         stiffness_scale = self.passive_stiffness_slider.value() / 100.0
         effective_stiffness = 500.0 * stiffness_scale
         self.passive_stiffness_value.setText(
-            f"{stiffness_scale:.2f}×  ({effective_stiffness:.1f} N·m/rad)"
+            f"等效刚度 {effective_stiffness:.1f} N·m/rad"
         )
+        if hasattr(self, "_refresh_passive_summary"):
+            self._refresh_passive_summary()
         self._apply_passive_joint_parameters()
 
     def _apply_passive_joint_parameters(self):
@@ -379,7 +396,9 @@ class SimulationRuntimeMixin:
                     if connected else "未检测到手柄，请连接后点击“检测并连接手柄”"
                 )
             else:
-                self.sim_control_status.setText("双罗盘 UI 控制窗口已打开")
+                self.sim_control_status.setText("Blender 内双罗盘控制已启用"
+                    if getattr(self.mujoco_simulator.physics_panel, 'embedded_ui', False)
+                    else "双罗盘 UI 控制窗口已打开")
         except Exception as e:
             self.sim_control_status.setText(f"控制模式切换失败: {e}")
 
@@ -401,14 +420,20 @@ class SimulationRuntimeMixin:
         if frame is None or self._is_closing:
             return
 
-        label_size = (self.actual_view.width(), self.actual_view.height(),
-                      self.actual_view.contentsRect().getRect(), self.actual_view.margin())
-        if (getattr(self, '_last_sim_camera_display_frame', None) is not frame
-                or getattr(self, '_last_sim_camera_display_size', None) != label_size):
-            show_camera_frame(self.actual_view, frame,
-                              (self.centroid_overlay, self.nav_overlay))
-            self._last_sim_camera_display_frame = frame
-            self._last_sim_camera_display_size = label_size
+        if self.actual_view.isVisible():
+            label_size = (self.actual_view.width(), self.actual_view.height(),
+                          self.actual_view.contentsRect().getRect(), self.actual_view.margin(),
+                          round(float(self.actual_view.devicePixelRatioF()), 3))
+            is_new_frame = getattr(self, '_last_sim_camera_display_frame', None) is not frame
+            if is_new_frame or getattr(self, '_last_sim_camera_display_size', None) != label_size:
+                show_camera_frame(self.actual_view, frame,
+                                  (self.centroid_overlay, self.nav_overlay))
+                self._last_sim_camera_display_frame = frame
+                self._last_sim_camera_display_size = label_size
+            if is_new_frame and hasattr(self, 'actual_scope_badge'):
+                fh, fw = frame.shape[:2]
+                self.actual_scope_badge.set_resolution(fw, fh)
+                self.actual_scope_badge.record_frame()
 
         segmenting = self.seg_running and hasattr(self, 'seg_queue')
         if segmenting and (frame is not getattr(self, '_last_sim_segmentation_frame', None)
@@ -449,10 +474,9 @@ class SimulationRuntimeMixin:
         self.t = []
         if clear_model_points:
             for grid in (getattr(self, "coord_labels", []), getattr(self, "coord_labels2", [])):
-                for i, row in enumerate(grid):
-                    for j, label in enumerate(row):
-                        axis = ["X", "Y", "Z"][j]
-                        label.setText(f"P{i + 1}_{axis}: 0")
+                for row in grid:
+                    for label in row:
+                        label.setText("—")
         if self.mujoco_simulator is not None:
             self.mujoco_simulator.enable_viewer_point_picking(False)
 
@@ -482,10 +506,9 @@ class SimulationRuntimeMixin:
         if not (0 <= row_index < len(self.coord_labels2)):
             return
         point = np.asarray(point, dtype=float)
-        point_num = row_index + 1
-        self.coord_labels2[row_index][0].setText(f"P{point_num}_X: {point[0]:.3f}")
-        self.coord_labels2[row_index][1].setText(f"P{point_num}_Y: {point[1]:.3f}")
-        self.coord_labels2[row_index][2].setText(f"P{point_num}_Z: {point[2]:.3f}")
+        self.coord_labels2[row_index][0].setText(f"{point[0]:.2f}")
+        self.coord_labels2[row_index][1].setText(f"{point[1]:.2f}")
+        self.coord_labels2[row_index][2].setText(f"{point[2]:.2f}")
 
     def _confirm_simulated_em_point(self, row_index):
         if not self.sim_em_pick_active:
@@ -518,13 +541,12 @@ class SimulationRuntimeMixin:
             self.sim_em_pick_active = False
             if self.mujoco_simulator is not None:
                 self.mujoco_simulator.enable_viewer_point_picking(False)
-            self.plotter.add_text(
-                "E1/E2/E3 已确认完成，正在自动配准...",
-                position="upper_left",
-                font_size=12,
-                color="white",
-                name="mujoco_pick_msg",
-            )
+            if getattr(self, "mujoco_pick_window", None) is not None:
+                self.mujoco_pick_window.hide()
+            try:
+                self.plotter.remove_actor("mujoco_pick_msg")
+            except Exception:
+                pass
             self.plotter.render()
             self.Kabsch_computer()
         return True
@@ -554,7 +576,7 @@ class SimulationRuntimeMixin:
             f"请在 MuJoCo viewer 肺部模型上点击候选 {point_name}，确认后点击右侧“记录标记点 {self.sim_em_pick_index + 1}”",
             position="upper_left",
             font_size=12,
-            color="white",
+            color="#0F172A",
             name="mujoco_pick_msg",
         )
         self.plotter.render()
@@ -570,10 +592,9 @@ class SimulationRuntimeMixin:
             return
         if not (0 <= row_index < len(self.coord_labels2)):
             return
-        point_num = row_index + 1
-        self.coord_labels2[row_index][0].setText(f"P{point_num}_X: {self.ref_pos[0]:.3f}")
-        self.coord_labels2[row_index][1].setText(f"P{point_num}_Y: {self.ref_pos[1]:.3f}")
-        self.coord_labels2[row_index][2].setText(f"P{point_num}_Z: {self.ref_pos[2]:.3f}")
+        self.coord_labels2[row_index][0].setText(f"{self.ref_pos[0]:.2f}")
+        self.coord_labels2[row_index][1].setText(f"{self.ref_pos[1]:.2f}")
+        self.coord_labels2[row_index][2].setText(f"{self.ref_pos[2]:.2f}")
 
     def begin_mujoco_em_point_picking(self):
         if not getattr(self, "is_simulation_mode", False) or self.mujoco_simulator is None:
@@ -613,7 +634,7 @@ class SimulationRuntimeMixin:
                 f"候选 {point_name}: X={point[0]:.2f}, Y={point[1]:.2f}, Z={point[2]:.2f}\n确认请点击右侧“记录标记点 {self.sim_em_pick_index + 1}”",
                 position="upper_left",
                 font_size=12,
-                color="white",
+                color="#0F172A",
                 name="mujoco_pick_msg",
             )
             self.plotter.render()
@@ -663,10 +684,14 @@ class SimulationRuntimeMixin:
         )
 
     def _reset_segmentation_ui(self):
+        from workbench_i18n import tr
         self.seg_running = False
         self.seg_button.blockSignals(True)
         self.seg_button.setChecked(False)
-        self.seg_button.setText("开始分割")
+        self.seg_button.setObjectName("")
+        self.seg_button.style().unpolish(self.seg_button)
+        self.seg_button.style().polish(self.seg_button)
+        self.seg_button.setText("● " + tr("seg_start"))
         self.seg_button.blockSignals(False)
 
     @QtCore.pyqtSlot(str)

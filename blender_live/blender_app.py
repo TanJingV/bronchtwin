@@ -31,6 +31,8 @@ from mathutils import Quaternion, Vector
 
 HERE = Path(__file__).resolve().parent
 EXTERNAL = os.environ.get('BRONCHTWIN_EXTERNAL') == '1'
+NATIVE_PANEL = EXTERNAL and os.environ.get('BRONCHTWIN_NATIVE_CONTROLS', '1') != '0'
+NATIVE_CONTROLS = None
 SCENE_DIR = Path(os.environ.get('BRONCHTWIN_SCENE_DIR', str(HERE)))
 MANIFEST_PATH = SCENE_DIR / "scene_manifest.json"
 OUT_DIR = SCENE_DIR / "out"
@@ -822,6 +824,13 @@ def sync_from_echo():
 
 
 def draw_hud():
+    if STATE.get('_offscreen_capture'):
+        return
+    if NATIVE_CONTROLS is not None and bpy.context.area == CONTROL_AREA['area']:
+        NATIVE_CONTROLS.draw()
+        return
+    if NATIVE_PANEL and bpy.context.area == RIGHT_AREA['area']:
+        return  # The native endoscope viewport contains only its camera image.
     if EXTERNAL:
         draw_twin_hud()
         return
@@ -1106,6 +1115,9 @@ def twin_tick(context, dt):
         APPLY_MS['v'] = apply_state()
         APPLY_MS['parse'] = STATE.get('parse_ms', 0.0)
     TWIN_INPUT.pulse(STATE.get('echo'))
+    if NATIVE_CONTROLS is not None:
+        NATIVE_CONTROLS.tick()
+        fit_native_camera()
     update_left_view(dt)
     update_tip_lamp(dt)
     if TWIN_FRAMES is not None:
@@ -1131,6 +1143,9 @@ class BronchLiveOperator(bpy.types.Operator):
     _prev = 0.0
 
     def modal(self, context, event):
+        if NATIVE_CONTROLS is not None and event.type != 'TIMER':
+            if NATIVE_CONTROLS.handle_event(event):
+                return {'RUNNING_MODAL'}
         if event.type == 'TIMER':
             now = time.perf_counter()
             dt = min(now - self._prev, 0.1)
@@ -1296,6 +1311,8 @@ class BronchLiveOperator(bpy.types.Operator):
         return {'PASS_THROUGH'}
 
     def cleanup(self, context):
+        if NATIVE_CONTROLS is not None:
+            NATIVE_CONTROLS.close()
         if TWIN_INPUT is not None:
             TWIN_INPUT.close()
         if TWIN_FRAMES is not None:
@@ -1317,6 +1334,8 @@ class BronchLiveOperator(bpy.types.Operator):
 
 LEFT_AREA = {"area": None}
 RIGHT_AREA = {"area": None, "mode": 0}
+CONTROL_AREA = {"area": None}
+_CAMERA_REGION_SIZE = None
 # right (endoscope) view shading, cycled with V:
 #   0 RENDERED  - scene world + head lamp (same pipeline as the offline
 #                 renders; no studio-HDRI environment lighting)
@@ -1454,44 +1473,130 @@ def _cfg_space(sp, clip_start):
         pass
 
 
+def fit_native_camera():
+    """Fit the square optical frame without stretching or changing its FOV."""
+    global _CAMERA_REGION_SIZE
+    area = RIGHT_AREA['area']
+    if not NATIVE_PANEL or area is None or area.type != 'VIEW_3D':
+        return
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+    if region is None or region.width < 8 or region.height < 8:
+        return
+    size = (region.width, region.height)
+    if size == _CAMERA_REGION_SIZE:
+        return
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    rv = area.spaces.active.region_3d
+    rv.view_perspective = 'CAMERA'
+    rv.view_camera_offset = (0., 0.)
+    rv.update()
+    corners = [location_3d_to_region_2d(region, rv, TIP_CAM.matrix_world @ p)
+               for p in TIP_CAM.data.view_frame(scene=bpy.context.scene)]
+    if any(p is None for p in corners):
+        return
+    width = max(p.x for p in corners)-min(p.x for p in corners)
+    height = max(p.y for p in corners)-min(p.y for p in corners)
+    if min(width, height) <= 0:
+        return
+    factor = min(region.width/width, region.height/height)
+    zoom = (math.sqrt(2.) + rv.view_camera_zoom/50.) * math.sqrt(factor)
+    rv.view_camera_zoom = max(-30., min(600., (zoom-math.sqrt(2.))*50.))
+    rv.update()
+    _CAMERA_REGION_SIZE = size
+
+
 def setup_layout(tip_cam):
-    """Split the 3D view: left = orbit (from ext_cam), right = tip camera."""
-    screen = bpy.context.screen
+    """Arrange native editors after Blender has initialized each new area."""
+    window = bpy.context.window
+    screen = window.screen
+    if NATIVE_PANEL:
+        screen.show_statusbar = False
+        for kind in ('PROPERTIES', 'OUTLINER', 'DOPESHEET_EDITOR'):
+            extra = next((a for a in screen.areas if a.type == kind), None)
+            if extra is not None:
+                with bpy.context.temp_override(window=window, screen=screen, area=extra):
+                    bpy.ops.screen.area_close()
+        phase = [0]
+        started = time.monotonic()
+        def arrange():
+            if time.monotonic()-started > 15.:
+                raise RuntimeError('Blender native editor layout did not initialize')
+            views = [a for a in screen.areas if a.type == 'VIEW_3D']
+            if not views or any(a.width < 8 or a.height < 8 for a in views):
+                return .05
+            base = min(views, key=lambda a: a.x)
+            with bpy.context.temp_override(window=window, screen=screen, area=base):
+                if phase[0] == 0:
+                    bpy.ops.screen.area_split(direction='VERTICAL', factor=.6)
+                    phase[0] = 1
+                    return .05
+                if phase[0] == 1:
+                    column = max(views, key=lambda a: a.x)
+                    height = min(300., max(260., column.height*.23))
+                    with bpy.context.temp_override(area=column):
+                        bpy.ops.screen.area_split(direction='HORIZONTAL', factor=height/column.height)
+                    phase[0] = 2
+                    return .05
+                column = sorted((a for a in views if a.x > base.x), key=lambda a: a.y)
+                if len(column) != 2:
+                    return .05
+                control, camera = column
+                CONTROL_AREA['area'] = control
+                _cfg_space(control.spaces.active, .0001)
+                csp = control.spaces.active
+                csp.shading.type = 'SOLID'
+                csp.show_region_header = csp.show_region_tool_header = csp.show_gizmo = False
+                _configure_viewports(window, base, camera, tip_cam)
+                start_live(window)
+            return None
+        bpy.app.timers.register(arrange, first_interval=.05)
+        return False
     area = next((a for a in screen.areas if a.type == 'VIEW_3D'), None)
     if area is None:
-        area = max(screen.areas, key=lambda a: a.width * a.height)
+        area = max(screen.areas, key=lambda a: a.width*a.height)
         area.type = 'VIEW_3D'
-    _cfg_space(area.spaces.active, 0.0005)
-    with bpy.context.temp_override(area=area, region=next(
-            r for r in area.regions if r.type == 'WINDOW')):
-        bpy.ops.screen.area_split(direction='VERTICAL', factor=0.5)
-    views = sorted((a for a in screen.areas if a.type == 'VIEW_3D'),
-                   key=lambda a: a.x)
-    left, right = views[0], views[-1]
-    LEFT_AREA["area"] = left
+    with bpy.context.temp_override(window=window, screen=screen, area=area):
+        bpy.ops.screen.area_split(direction='VERTICAL', factor=.5)
+        views = sorted((a for a in screen.areas if a.type == 'VIEW_3D'), key=lambda a: a.x)
+        _configure_viewports(window, views[0], views[-1], tip_cam)
+    return True
+
+
+def _configure_viewports(window, left, right, tip_cam):
+    # RNA region-visibility updates also need a live window context.
+    screen = window.screen
+    LEFT_AREA['area'] = left
     lsp = left.spaces.active
+    _cfg_space(lsp, .0005)
     lsp.region_3d.view_perspective = 'PERSP'
     lsp.region_3d.view_matrix = EXT_CAM.matrix_world.inverted()
-    lsp.region_3d.view_distance = FOLLOW["default_dist"]
+    lsp.region_3d.view_distance = FOLLOW['default_dist']
     lsp.region_3d.view_location = tip_vec()
     rsp = right.spaces.active
-    _cfg_space(rsp, 0.0001)
+    _cfg_space(rsp, .0001)
     rsp.camera = tip_cam
+    if NATIVE_PANEL:
+        for space in (lsp, rsp):
+            space.show_region_header = False
+            space.show_region_tool_header = False
+        rsp.show_gizmo = False
+        tip_cam.data.show_passepartout = True
+        tip_cam.data.passepartout_alpha = 1.
     rsp.region_3d.view_perspective = 'CAMERA'
-    RIGHT_AREA["area"] = right
+    RIGHT_AREA['area'] = right
     apply_right_mode(0)
     # endoscope view: show only the bronchus + head lamp (local view), so the
     # robot's own base / drive / tip meshes never fill the picture while the
     # lens is still inside the housing or right behind the tip marker
     try:
-        vl = bpy.context.view_layer
-        for o in bpy.context.scene.objects:
+        vl = window.view_layer
+        for o in window.scene.objects:
             o.select_set(False)
         keep = [BRONCH_OBJ, *TIP_LAMP["objects"]]
         for o in keep:
             o.select_set(True)
         vl.objects.active = keep[0]
-        with bpy.context.temp_override(area=right, region=next(
+        with bpy.context.temp_override(window=window, screen=screen, area=right, region=next(
                 r for r in right.regions if r.type == 'WINDOW')):
             bpy.ops.view3d.localview(frame_selected=False)
         for o in keep:
@@ -1501,16 +1606,16 @@ def setup_layout(tip_cam):
         print("[layout] right local view failed:", _e)
     # left (orbit) view: everything except the right view's bronchus copy
     try:
-        vl = bpy.context.view_layer
-        for o in bpy.context.scene.objects:
+        vl = window.view_layer
+        for o in window.scene.objects:
             try:
                 o.select_set(o is not BRONCH_OBJ and o not in TIP_LAMP["objects"])
             except Exception:
                 pass
-        with bpy.context.temp_override(area=left, region=next(
+        with bpy.context.temp_override(window=window, screen=screen, area=left, region=next(
                 r for r in left.regions if r.type == 'WINDOW')):
             bpy.ops.view3d.localview(frame_selected=False)
-        for o in bpy.context.scene.objects:
+        for o in window.scene.objects:
             try:
                 o.select_set(False)
             except Exception:
@@ -1694,24 +1799,35 @@ def run_smoke():
 
 # ---------------------------------------------------------------- main
 
+def start_live(window):
+    global TWIN_INPUT, TWIN_FRAMES, NATIVE_CONTROLS
+    area = LEFT_AREA['area']
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    with bpy.context.temp_override(window=window, screen=window.screen, area=area, region=region):
+        home_state()
+        apply_state()
+        if EXTERNAL:
+            from twin_view import KeyboardBridge, FrameExporter
+            TWIN_INPUT = KeyboardBridge()
+            TWIN_FRAMES = FrameExporter()
+            if NATIVE_PANEL:
+                from native_controls import NativeControls
+                NATIVE_CONTROLS = NativeControls(CONTROL_AREA['area'], STATE, TWIN_INPUT)
+        bpy.utils.register_class(BronchLiveOperator)
+        bpy.ops.wm.bronch_live('INVOKE_DEFAULT')
+
+
 def main():
-    global TWIN_INPUT, TWIN_FRAMES
     if EXTERNAL:
         bpy.context.preferences.view.show_splash = False
-    if ARGS["smoke"]:
+    if ARGS['smoke']:
         run_smoke()
         return
-    ext_cam = build_scene()
-    setup_layout(TIP_CAM)
-    home_state()
-    apply_state()
-    if EXTERNAL:
-        from twin_view import KeyboardBridge, FrameExporter
-        TWIN_INPUT = KeyboardBridge()
-        TWIN_FRAMES = FrameExporter()
-    bpy.utils.register_class(BronchLiveOperator)
-    bpy.ops.wm.bronch_live('INVOKE_DEFAULT')
+    window = bpy.context.window
+    build_scene()
+    if setup_layout(TIP_CAM):
+        start_live(window)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -45,27 +45,38 @@ class SimRealSyncMixin(VisualImitationMixin):
                 self.sync_bend_calibration = candidate
             except (ValueError, TypeError, OSError, AttributeError) as exc:
                 self.sync_bend_calibration_error = str(exc)
+        from workbench_components import SyncPipelineDiagram
+        from workbench_i18n import get_preferences, tr
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(14)
-        title = ui_label('实机同步', 'navTitle')
-        layout.addWidget(title)
-        layout.addWidget(ui_label('连接机器人 · 跟随仿真 · 状态监测', 'navMuted'))
-        note = QtWidgets.QLabel('点击开启同步，仿真归零、实机六个弯曲电机回零，直线导轨保留当前位置。\n无需预先回到初始状态；前进／后退按住运动，松开停止。')
+        layout.setContentsMargins(10, 10, 12, 12)
+        layout.setSpacing(10)
+
+        # 4.1 数字孪生同步链路拓扑图（直接置顶，与 v2 示意图 1:1 一致）
+        self.sync_pipeline = SyncPipelineDiagram(tab)
+        layout.addWidget(self.sync_pipeline)
+
+        note = QtWidgets.QLabel('点击开启同步，仿真归零、实机六个弯曲电机回零，直线导轨保留当前位置。')
         note.setWordWrap(True)
         note.setObjectName('navMuted')
 
-        card, controls = ui_card('设备连接')
-        controls.addWidget(ui_label('控制器地址'))
-        self.sync_endpoint = QtWidgets.QLineEdit('192.168.0.250')
+        # 4.2 控制器连接 + 实机跟随开关双栏
+        conn_card, controls = ui_card(tr('sync_conn_card'))
+        self.sync_conn_card = conn_card
+        self.sync_addr_lbl = ui_label(tr('sync_ctrl_addr'), 'navMuted')
+        ip_row = QtWidgets.QHBoxLayout()
+        ip_row.setSpacing(6)
+        self.sync_endpoint = QtWidgets.QLineEdit(get_preferences().data.get('default_trio_ip', '192.168.0.250'))
         self.sync_endpoint.setMinimumWidth(0)
-        controls.addWidget(self.sync_endpoint)
-        self.sync_connect = QtWidgets.QPushButton('连接机器人')
+        ip_row.addWidget(self.sync_endpoint, 1)
+        self.sync_connect = QtWidgets.QPushButton(tr('sync_connect'))
+        self.sync_connect.setObjectName('navPrimary')
         self.sync_connect.clicked.connect(self._connect_real_sync)
-        self.sync_disconnect = QtWidgets.QPushButton('断开')
+        self.sync_disconnect = QtWidgets.QPushButton(tr('sync_disconnect'))
         self.sync_disconnect.clicked.connect(self._disconnect_real_sync)
-        controls.addWidget(ResponsiveGrid([self.sync_connect, self.sync_disconnect], 160, 2))
+        ip_row.addWidget(self.sync_connect)
+        ip_row.addWidget(self.sync_disconnect)
+        controls.addLayout(ip_row)
         # Retain the calibration value/signal interface without a user-facing setting.
         self.sync_bend_gain = QtWidgets.QSpinBox(tab)
         self.sync_bend_gain.hide()
@@ -78,37 +89,54 @@ class SimRealSyncMixin(VisualImitationMixin):
         self.sync_bend_profile_label.setWordWrap(True)
         if self.sync_bend_calibration:
             kind = f"{len(self.sync_bend_calibration['angular_gains'][0])} 方位连续幅度补偿" if 'angular_gains' in self.sync_bend_calibration else '分方向幅度补偿'
-            self.sync_bend_profile_label.setText('已加载'+kind+' · 自由空间局部验证')
+            self.sync_bend_profile_label.setText('已加载 ' + kind + ' · 自由空间局部验证')
         elif self.sync_bend_calibration_error:
-            self.sync_bend_profile_label.setText('弯曲标定未加载，使用原始映射：'+self.sync_bend_calibration_error)
+            self.sync_bend_profile_label.setText('弯曲标定未加载，使用原始映射：' + self.sync_bend_calibration_error)
+        self.sync_bend_profile_label.setObjectName('navNotice')
         controls.addWidget(self.sync_bend_profile_label)
-        self.sync_bend_profile_label.setObjectName('navMuted')
-        layout.addWidget(card)
-        card, controls = ui_card('同步状态')
+        controls.addStretch()
+
+        state_card = QtWidgets.QFrame()
+        state_card.setObjectName('navCard')
+        self.sync_state_card = state_card
+        controls = QtWidgets.QVBoxLayout(state_card)
+        controls.setContentsMargins(14, 11, 14, 11)
+        controls.setSpacing(8)
+        state_hdr = QtWidgets.QHBoxLayout()
+        state_hdr.setSpacing(8)
+        self.sync_state_title_lbl = QtWidgets.QLabel(tr('sync_state_card'))
+        self.sync_state_title_lbl.setObjectName('navSectionTitle')
+        state_card._title_label = self.sync_state_title_lbl
+        state_hdr.addWidget(self.sync_state_title_lbl)
+        state_hdr.addStretch(1)
         self.sync_status = QtWidgets.QLabel('同步关闭')
-        self.sync_status.setStyleSheet('font-size: 20px; font-weight: 600;')
-        controls.addWidget(self.sync_status)
+        self.sync_status.setObjectName('navBadge')
+        self.sync_status.setMaximumHeight(26)
+        state_hdr.addWidget(self.sync_status, 0, QtCore.Qt.AlignVCenter)
+        controls.addLayout(state_hdr)
+        self.sync_toggle = QtWidgets.QPushButton(tr('sync_start'))
+        self.sync_toggle.setMinimumHeight(34)
+        self.sync_toggle.setObjectName('navPrimary')
+        self.sync_toggle.clicked.connect(self._toggle_real_sync)
+        controls.addWidget(self.sync_toggle)
         self.sync_control_source = QtWidgets.QLabel('控制来源：等待仿真启动')
+        self.sync_control_source.setObjectName('navMuted')
         controls.addWidget(self.sync_control_source)
         self.sync_preview_status = QtWidgets.QLabel('请先启动仿真并连接机器人')
         self.sync_preview_status.setWordWrap(True)
         self.sync_preview_status.setObjectName('navNotice')
         controls.addWidget(self.sync_preview_status)
-        self.sync_toggle = QtWidgets.QPushButton('开启同步')
-        self.sync_toggle.setMinimumHeight(44)
-        self.sync_toggle.setObjectName('navPrimary')
-        self.sync_toggle.clicked.connect(self._toggle_real_sync)
-        controls.addWidget(self.sync_toggle)
         controls.addWidget(note)
-        layout.addWidget(card)
+        layout.addWidget(ResponsiveGrid([conn_card, state_card], 340, 2))
 
-        visual_card, visual_layout = ui_card('内窥镜视觉纠偏', '可选功能 · 展开后选择相机、查看画面及管理路线。')
+        visual_card, visual_layout = ui_card(tr('sync_visual_card'), tr('sync_visual_desc'))
+        self.sync_visual_card = visual_card
         visual_body = QtWidgets.QWidget()
         visual_controls = QtWidgets.QVBoxLayout(visual_body)
         visual_controls.setContentsMargins(0, 0, 0, 0)
-        visual_controls.setSpacing(12)
+        visual_controls.setSpacing(10)
         self._setup_visual_imitation(visual_controls)
-        self.sync_visual_disclosure = Disclosure('展开视觉纠偏', visual_body)
+        self.sync_visual_disclosure = Disclosure(tr('sync_visual_expand'), visual_body)
         visual_layout.addWidget(self.sync_visual_disclosure)
         layout.addWidget(visual_card)
 
@@ -119,7 +147,7 @@ class SimRealSyncMixin(VisualImitationMixin):
         self.sync_scope.hide()
 
         self.sync_advanced_toggle = QtWidgets.QToolButton()
-        self.sync_advanced_toggle.setText('标定与诊断')
+        self.sync_advanced_toggle.setText(tr('sync_advanced'))
         self.sync_advanced_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self.sync_advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
         self.sync_advanced_toggle.setCheckable(True)
@@ -209,15 +237,19 @@ class SimRealSyncMixin(VisualImitationMixin):
         strip = QtWidgets.QWidget()
         strip_layout = QtWidgets.QHBoxLayout(strip)
         strip_layout.setContentsMargins(4, 0, 4, 0)
-        strip_layout.setSpacing(8)
+        strip_layout.setSpacing(10)
+        self.sim_time_status = QtWidgets.QLabel('SIM 00:00.0s')
+        self.sim_time_status.setStyleSheet('font-family: Consolas; font-size: 12px; color: #8393A7;')
+        strip_layout.addWidget(self.sim_time_status)
         self.sync_global_indicator = QtWidgets.QLabel()
-        self.sync_global_indicator.setFixedSize(12, 12)
+        self.sync_global_indicator.setFixedSize(10, 10)
         strip_layout.addWidget(self.sync_global_indicator)
-        self.sync_global_status = QtWidgets.QLabel('实机同步关闭')
-        self.sync_global_status.setStyleSheet('font-size: 12px; font-weight: 600; color: #475569;')
-        self.sync_global_status.setMinimumWidth(150)
+        self.sync_global_status = QtWidgets.QLabel('实机同步 · 未连接')
+        self.sync_global_status.setStyleSheet('font-size: 13px; font-weight: 600; color: #4D5E73;')
+        self.sync_global_status.setMinimumWidth(140)
         strip_layout.addWidget(self.sync_global_status)
-        self.sync_global_stop = QtWidgets.QPushButton('停止实机同步')
+        self.sync_global_stop = QtWidgets.QPushButton(tr('sync_global_stop'))
+        self.sync_global_stop.setObjectName('dangerButton')
         self.sync_global_stop.setEnabled(False)
         self.sync_global_stop.clicked.connect(self._stop_real_sync)
         strip_layout.addWidget(self.sync_global_stop)
@@ -233,6 +265,78 @@ class SimRealSyncMixin(VisualImitationMixin):
             except Exception as exc:
                 self.sync_profile_status.setText(f'现场配置未加载：{exc}')
         self._refresh_real_sync()
+
+    def _apply_sync_theme(self, theme: str):
+        from sync_workspace_ui import build_sync_qss
+        from workbench_style import get_ui_scale
+        if hasattr(self, 'sync_workspace_root'):
+            self.sync_workspace_root.setStyleSheet(build_sync_qss(theme, ui_scale=get_ui_scale()))
+        if hasattr(self, 'sync_pipeline'):
+            self.sync_pipeline.apply_language()
+
+    def _apply_sync_scale(self, scale: float):
+        from sync_workspace_ui import build_sync_qss
+        from workbench_i18n import get_preferences
+        s = max(0.90, min(1.60, float(scale)))
+        if hasattr(self, 'sync_workspace_root'):
+            self.sync_workspace_root.setStyleSheet(build_sync_qss(get_preferences().theme, ui_scale=s))
+            for rg in self.sync_workspace_root.findChildren(ResponsiveGrid):
+                rg.set_ui_scale(s)
+        if hasattr(self, 'sync_pipeline') and hasattr(self.sync_pipeline, 'apply_scale'):
+            self.sync_pipeline.apply_scale(s)
+        if hasattr(self, 'sync_status'):
+            self.sync_status.setMaximumHeight(max(24, int(round(28 * s))))
+        if hasattr(self, 'sync_toggle'):
+            self.sync_toggle.setMinimumHeight(max(32, int(round(36 * s))))
+        for table in (getattr(self, 'sync_values', None), getattr(self, 'sync_limits', None)):
+            if table is not None:
+                table.verticalHeader().setDefaultSectionSize(max(30, int(round(34 * s))))
+        if hasattr(self, 'sim_time_status'):
+            self.sim_time_status.setStyleSheet(
+                f'font-family: Consolas; font-size: {max(11, int(round(12 * s)))}px; color: #8393A7;'
+            )
+        if hasattr(self, 'sync_global_indicator'):
+            dot_sz = max(10, int(round(10 * s)))
+            if dot_sz % 2 == 1:
+                dot_sz += 1
+            self.sync_global_indicator.setFixedSize(dot_sz, dot_sz)
+        if hasattr(self, 'sync_global_status'):
+            self.sync_global_status.setStyleSheet(
+                f'font-size: {max(12, int(round(13 * s)))}px; font-weight: 600; color: #4D5E73;'
+            )
+            self.sync_global_status.setMinimumWidth(max(135, int(round(145 * s))))
+
+    def _apply_sync_language(self):
+        from workbench_i18n import tr
+        if hasattr(self, 'sync_title_lbl'):
+            self.sync_title_lbl.setText(tr('sync_title'))
+        if hasattr(self, 'sync_subtitle_lbl'):
+            self.sync_subtitle_lbl.setText(tr('sync_subtitle'))
+        if hasattr(self, 'sync_pipeline'):
+            self.sync_pipeline.apply_language()
+        if hasattr(self, 'sync_conn_card'):
+            self.sync_conn_card._title_label.setText(tr('sync_conn_card'))
+        if hasattr(self, 'sync_addr_lbl'):
+            self.sync_addr_lbl.setText(tr('sync_ctrl_addr'))
+        if hasattr(self, 'sync_disconnect'):
+            self.sync_disconnect.setText(tr('sync_disconnect'))
+        if hasattr(self, 'sync_state_card'):
+            self.sync_state_card._title_label.setText(tr('sync_state_card'))
+        if hasattr(self, 'sync_visual_card'):
+            self.sync_visual_card._title_label.setText(tr('sync_visual_card'))
+            if self.sync_visual_card._desc_label is not None:
+                self.sync_visual_card._desc_label.setText(tr('sync_visual_desc'))
+        if hasattr(self, 'sync_visual_disclosure'):
+            self.sync_visual_disclosure.toggle.setText(tr('sync_visual_expand'))
+        if hasattr(self, 'sync_advanced_toggle'):
+            self.sync_advanced_toggle.setText(tr('sync_advanced'))
+        if hasattr(self, 'sync_advanced'):
+            for i, key in enumerate(('sync_tab_cal', 'sync_tab_diag', 'sync_tab_new')):
+                if i < self.sync_advanced.count():
+                    self.sync_advanced.setTabText(i, tr(key))
+        if hasattr(self, 'sync_global_stop'):
+            calibrating = bool(getattr(getattr(self, 'bend_calibration_panel', None), 'busy', False))
+            self.sync_global_stop.setText(tr('sync_global_stop_bend') if calibrating else tr('sync_global_stop'))
 
     def _sync_error(self, exc):
         self.real_sync_action_error = str(exc)
@@ -408,25 +512,35 @@ class SimRealSyncMixin(VisualImitationMixin):
         # A subtle 1.6 s pulse signals activity without flashing the entire footer.
         alpha = int(190 + 65 * np.cos(time.monotonic() * 2 * np.pi / 1.6)) if pulse else 255
         rgb = ', '.join(str(int(color[i:i+2], 16)) for i in (1, 3, 5))
+        rad = max(5, self.sync_global_indicator.width() // 2)
         self.sync_global_indicator.setStyleSheet(
-            f'background-color: rgba({rgb}, {alpha}); border-radius: 6px;')
+            f'background-color: rgba({rgb}, {alpha}); border-radius: {rad}px;')
         self.sync_global_indicator.setProperty('syncState', kind)
         self.sync_global_indicator.setAccessibleName('实机同步：' + label)
-        self.sync_global_status.setText('实机同步 · ' + label)
+        from workbench_i18n import get_preferences
+        en = get_preferences().language == 'en'
+        en_map = {'未连接': 'Disconnected', '已连接': 'Connected', '同步中': 'Active',
+                  '限幅/外推': 'Limited', '连接中': 'Connecting', '标定中': 'Calibrating',
+                  '回零中': 'Homing', '故障': 'Fault'}
+        prefix = 'Real Sync · ' if en else '实机同步 · '
+        shown = en_map.get(label, label) if en else label
+        self.sync_global_status.setText(prefix + shown)
         tooltip = detail or str(error or status or label)
         self.sync_global_indicator.setToolTip(tooltip)
         self.sync_global_status.setToolTip(tooltip)
 
     def _refresh_real_sync(self):
+        from workbench_i18n import get_preferences, tr
+        lang = get_preferences().language
         calibrating = bool(getattr(getattr(self,'bend_calibration_panel',None),'busy',False))
         if hasattr(self,'sync_page'):
             self.sync_page.setEnabled(not calibrating)
         if calibrating:
             self._update_sync_indicator(calibrating=True, detail='弯曲标定正在进行，可随时停止。')
             self.sync_global_stop.setEnabled(True)
-            self.sync_global_stop.setText('停止弯曲标定')
+            self.sync_global_stop.setText(tr('sync_global_stop_bend'))
             return
-        self.sync_global_stop.setText('停止实机同步')
+        self.sync_global_stop.setText(tr('sync_global_stop'))
         self._refresh_visual_imitation()
         worker = self.real_sync_worker
         state = worker.state() if worker else {}
@@ -438,7 +552,9 @@ class SimRealSyncMixin(VisualImitationMixin):
         speed_widget = getattr(self, 'auto_param_widgets', {}).get('forward_speed')
         if speed_widget is not None:
             speed_widget.setReadOnly(False)
-            speed_widget.setToolTip('前半程使用此巡航速度，后半程平滑提高至 1.25 倍；转弯减速，最后 12 mm 逐步降回原速度。连接实机不会覆盖该设置。')
+            fusion = getattr(getattr(self, 'mujoco_simulator', None), 'fixed_control_period', False)
+            speed_widget.setToolTip('自动导航按弯道、接触和终点距离调整进给，停止时给定为零；物理步长固定 2 ms。'
+                                   if fusion else '进给巡航目标随路径曲率和终点距离调整。')
         if self.real_sync_enable_pending:
             if connected:
                 self.real_sync_enable_pending = False
@@ -451,7 +567,7 @@ class SimRealSyncMixin(VisualImitationMixin):
             panel.sync_zeroing = bool(state.get('zeroing'))
         self.sync_endpoint.setEnabled(not alive)
         self.sync_connect.setEnabled(not alive)
-        self.sync_connect.setText('已连接' if connected else ('连接中…' if alive else '连接机器人'))
+        self.sync_connect.setText('已连接' if connected else ('连接中…' if alive else tr('sync_connect')))
         self.sync_disconnect.setEnabled(alive)
         self.sync_control_source.setText('当前控制：' + self._sync_source_name())
         reason = None
@@ -490,8 +606,12 @@ class SimRealSyncMixin(VisualImitationMixin):
             except ValueError as exc:
                 reason = reason or ('不能同步：' + str(exc))
         status = state.get('status', '')
-        self.sync_status.setText('实机跟随中' if armed else ('同步关闭 · 已连接' if connected else '同步关闭 · 未连接'))
-        self.sync_status.setStyleSheet('font-size: 20px; font-weight: 600; color: ' + ('#13795b;' if armed else '#526171;'))
+        self.sync_status.setText('实机跟随中' if armed else ('同步关闭 · 已连接' if connected else '同步关闭'))
+        st_prop = 'parked' if armed else ('running' if connected else '')
+        if self.sync_status.property('state') != st_prop:
+            self.sync_status.setProperty('state', st_prop)
+            self.sync_status.style().unpolish(self.sync_status)
+            self.sync_status.style().polish(self.sync_status)
         detail = '正在跟随仿真，停止按钮可随时取消本模块运动。' if armed else (reason or '准备就绪，点击“开启同步”后实机将跟随仿真。')
         if self._uses_virtual_joystick():
             detail += '\n罗盘松手回中；右键切换保持。进给按住按钮运动，松开停止。'
@@ -503,7 +623,7 @@ class SimRealSyncMixin(VisualImitationMixin):
                 detail += (f"\n实机导轨当前速度：{feed_reference['speed_mm_s']:.3f} mm/s"
                            f"（导轨 {feed_reference['speed_native_s']:g} 原生单位/秒，按已有进给标定换算）。")
                 if speed_widget is not None:
-                    detail += f'\n仿真导航巡航速度：{speed_widget.value():g} mm/s，后半程最高 {1.25*speed_widget.value():g} mm/s，保留转弯和终点减速。'
+                    detail += f'\n仿真导航进给目标为 {speed_widget.value():g} mm/s。'
             if 'model_mode' not in state:
                 detail += '\n目标为普通模式预览；执行时读取控制器 VR(250) 的实际分支。'
         if armed and state.get('waiting_for_command'):
@@ -531,7 +651,7 @@ class SimRealSyncMixin(VisualImitationMixin):
         if self.real_sync_action_error:
             detail += '\n' + self.real_sync_action_error
         self.sync_preview_status.setText(detail)
-        self.sync_toggle.setText('停止同步' if armed or self.real_sync_enable_pending else '开启同步')
+        self.sync_toggle.setText(tr('sync_stop') if armed or self.real_sync_enable_pending else tr('sync_start'))
         self.sync_toggle.setEnabled(armed or self._uses_virtual_joystick() or reason is None)
         active = bool(armed or self.real_sync_enable_pending)
         if self.sync_toggle.property('active') != active:
@@ -541,6 +661,14 @@ class SimRealSyncMixin(VisualImitationMixin):
         self._update_sync_indicator(state, alive=alive, coverage=coverage,
                                     detail=self._sync_source_name() + '\n' + detail)
         self.sync_global_stop.setEnabled(armed or self.real_sync_enable_pending)
+        if hasattr(self, 'sync_pipeline'):
+            sim_on = bool(getattr(self, 'is_simulation_mode', False) and self.mujoco_simulator is not None)
+            map_tag = (
+                f"{len(self.sync_bend_calibration['angular_gains'][0])}向"
+                if self.sync_bend_calibration and 'angular_gains' in self.sync_bend_calibration
+                else ('补偿' if self.sync_bend_calibration else '默认')
+            )
+            self.sync_pipeline.update_state(sim_on, connected, armed, map_tag, self.sync_endpoint.text().strip())
         for axis in range(7):
             measured = state.get('measured', [float('nan')]*7)[axis]
             demand = state.get('demand', [float('nan')]*7)[axis]

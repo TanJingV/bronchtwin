@@ -29,9 +29,21 @@ class RunSpec:
 
 class ControlCenter(tk.Tk):
     def __init__(self) -> None:
+        if os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BronchTwin.Workbench.App")
+            except Exception:
+                pass
         super().__init__()
         self.title("支气管机器人导航控制中心")
         self.geometry("1100x780")
+        ico_path = ROOT_DIR / "desktop_launcher" / "app.ico"
+        if os.name == "nt" and ico_path.is_file():
+            try:
+                self.iconbitmap(default=str(ico_path))
+            except Exception:
+                pass
 
         self.proc: Optional[subprocess.Popen] = None
         self.proc_name: Optional[str] = None

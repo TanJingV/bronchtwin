@@ -49,11 +49,25 @@ class KeyboardBridge:
         self.pending = deque(p for p in self.pending if 'event' in p)
         self.changed(name)
 
-    def release(self):
-        if self.keys:
+    def send_control(self, action, **values):
+        """The native panel sends targets to the same platform controller."""
+        control = dict(action=action, **values)
+        # A drag sends absolute vectors. Keep its newest sample, and never let
+        # queued pressed samples replay after its release or a stop/reset.
+        if action in ('stop', 'center', 'reset', 'release'):
             self.keys.clear()
-            self.pending = deque(p for p in self.pending if 'event' in p)
-            self.changed()
+            self.pending.clear()
+        elif action in ('compass', 'feed'):
+            self.pending = deque(p for p in self.pending if not (
+                (p.get('control') or {}).get('action') == action and
+                (p.get('control') or {}).get('index') == values.get('index')))
+        self.sequence += 1
+        self.pending.append(dict(session=self.session, seq=self.sequence,
+                                 keys=sorted(self.keys), control=control))
+        self.last_send = 0.
+
+    def release(self):
+        self.send_control('release')
 
     def pulse(self, echo=None):
         if self.closed:
@@ -61,7 +75,7 @@ class KeyboardBridge:
         ack = int((echo or {}).get('keyboard_ack_seq', -1))
         while self.pending and self.pending[0]['seq'] <= ack:
             self.current = self.pending.popleft()
-            self.current = {k: v for k, v in self.current.items() if k != 'event'}
+            self.current = {k: v for k, v in self.current.items() if k not in ('event', 'control')}
         now = time.perf_counter()
         if now - self.last_send < .05:
             return
@@ -154,12 +168,17 @@ class FrameExporter:
                 projection = tip_camera.calc_matrix_camera(context.evaluated_depsgraph_get(),
                     x=width, y=height)
             else:
+                space.region_3d.update()
                 view = space.region_3d.view_matrix.copy()
                 projection = space.region_3d.window_matrix.copy()
             with context.temp_override(area=area, region=region):
                 began = time.perf_counter()
-                buffer.draw_view3d(context.scene, context.view_layer, space, region,
-                    view, projection, do_color_management=True, draw_background=True)
+                state['_offscreen_capture'] = True
+                try:
+                    buffer.draw_view3d(context.scene, context.view_layer, space, region,
+                        view, projection, do_color_management=True, draw_background=True)
+                finally:
+                    state['_offscreen_capture'] = False
                 drawn = time.perf_counter()
                 with buffer.bind():
                     raw = gpu.state.active_framebuffer_get().read_color(
@@ -182,7 +201,9 @@ class FrameExporter:
         directory = Path(os.environ['BRONCHTWIN_SCENE_DIR'])
         try:
             (directory/'render_metrics.json').write_text(
-                json.dumps(dict(self.metrics, gpu=self.gpu_info)), encoding='utf-8')
+                json.dumps(dict(self.metrics, gpu=self.gpu_info,
+                    frame_sizes={side:[writer.width, writer.height]
+                                 for side,(writer,_) in self.channels.items()})), encoding='utf-8')
         except OSError:
             pass  # Diagnostics must not stop a running viewer.
 

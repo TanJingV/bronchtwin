@@ -1,0 +1,11 @@
+{
+  "language": "zh",
+  "theme": "clinical",
+  "font_scale": "standard",
+  "show_world_axes": true,
+  "show_scope_hud": true,
+  "plot_history_len": 300,
+  "default_trio_ip": "192.168.0.250",
+  "default_ndi_port": "COM6",
+  "recording_dir": "data/mujoco_recordings"
+}

@@ -34,6 +34,8 @@ def find_blender(explicit=None):
             raise RuntimeError(f'Blender 路径不存在：{path}')
         return path.resolve()
     candidates = []
+    if os.name == 'posix':
+        candidates.append(Path(__file__).resolve().parents[1]/'runtime/blender-linux/blender')
     command = shutil.which('blender')
     if command:
         candidates.append(Path(command))
@@ -44,7 +46,7 @@ def find_blender(explicit=None):
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
-    raise RuntimeError('未找到 Blender。请安装 Blender，或设置 BLENDER_EXE 为 blender.exe 的完整路径。')
+    raise RuntimeError('未找到 Blender。请安装 Blender，或设置 BLENDER_EXE 为其可执行文件的完整路径。')
 
 def child_environment():
     env = os.environ.copy()

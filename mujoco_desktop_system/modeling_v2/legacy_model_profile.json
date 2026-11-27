@@ -3,7 +3,7 @@
   "application_entry": "mujoco_desktop_system",
   "original_ui": "mujoco_desktop_system/window/simulation_window.py",
   "model": "mujoco_desktop_system/meshes/bronchtwin.xml",
-  "model_sha256": "43819b34b289ef2bea983fe9ed14858822d2840a69cbbaa6d4428422939db721",
+  "model_sha256": "388c7abc90bbd26920d04cc79c4fde0090eb45adb0be400b60838e6c9f6a9823",
   "render_profile": "enhanced",
   "process_physics_enabled": true,
   "model_package_manifest": "mujoco_desktop_system/meshes/model_manifest.json",

@@ -192,7 +192,8 @@ def worker_main(config, command_queue, events, snapshots):
                 deadline = time.monotonic()
                 time.sleep(.002)
             now = time.monotonic()
-            if processed or now-last_snapshot >= 1/config.snapshot_hz:
+            if (processed or now-last_snapshot >= 1/config.snapshot_hz
+                    or (session.mode == 'manual' and getattr(backend, 'navigation_feedback_due', False))):
                 snapshot()
                 last_snapshot = now
         snapshot()

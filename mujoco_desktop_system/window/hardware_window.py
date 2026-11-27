@@ -365,6 +365,12 @@ class MainWindow(DualCameraRecordingMixin, QtWidgets.QMainWindow):
         super().__init__()
         self._is_closing = False
         self.setWindowTitle("自动介入")
+        try:
+            from workbench_style import get_application_icon, set_windows_app_user_model_id
+            set_windows_app_user_model_id()
+            self.setWindowIcon(get_application_icon())
+        except Exception:
+            pass
         self.data_queue = data_queue
         self.intrinsic_camera_matrix = np.array([[229.59784258, 0, 200.52304737],
                                                  [0, 227.66142868, 166.61526572],
@@ -2274,9 +2280,15 @@ class MainWindow(DualCameraRecordingMixin, QtWidgets.QMainWindow):
     def closeEvent(self, event):
         print("[Exit] 正在强制退出...")
 
-        # 1. 停止定时器 (防止 UI 刷新)
+        # 1. 停止定时器与相机句柄
         if hasattr(self, 'timer'): self.timer.stop()
         if hasattr(self, 'video_timer'): self.video_timer.stop()
+        if getattr(self, 'cap', None) is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
         self.is_recording_trajectory = False
         self.stop_dual_camera_recording()
         for writer_name in ("real_video_writer", "virt_video_writer"):

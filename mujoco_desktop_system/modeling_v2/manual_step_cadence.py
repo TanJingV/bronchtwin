@@ -1,8 +1,4 @@
-"""Preserve control-frame duration across free, return and contact intervals.
-
-Legacy models keep fine contact steps. Qualified models opt into a normal
-contact interval with a fine-step cooldown for difficult/numerical cases.
-"""
+"""Keep one control period across manual adaptive steps and fixed-step navigation."""
 import math
 
 import numpy as np
@@ -106,20 +102,28 @@ class ManualStepCadence:
         if self.contact_release_s is None:
             self.contact_release_s = regularizer.release_steps * old_step
 
-        automatic = (panel.auto_action is not None
-                     or getattr(panel, 'auto_hold_vectors', None) is not None
-                     or bool(getattr(sim, 'navigation_failure_hold', False)))
-        wall_contacts = guard._wall_contact_indices() if guard.enabled else ()
-        contact = bool(len(wall_contacts) or regularizer.remaining_steps)
         candidate = self.contact_timestep_s is not None
-        if candidate and self._difficult_contact(sim, wall_contacts, now):
+        # A parked navigation session keeps collision enabled until manual takeover.
+        # Held bend commands alone can outlast that session during manual feed.
+        navigation = panel.auto_action is not None or getattr(sim, '_navigation_lung_collision_active', False)
+        if not sim._physics_steps_pending:
+            guard.fixed_navigation_step = bool(candidate and navigation)
+        fixed = guard.fixed_navigation_step
+        legacy_auto = not candidate and (
+            panel.auto_action is not None or getattr(panel, 'auto_hold_vectors', None) is not None
+            or bool(getattr(sim, 'navigation_failure_hold', False)))
+        wall_contacts = guard._wall_contact_indices() if guard.enabled and not fixed else ()
+        contact = bool(len(wall_contacts) or regularizer.remaining_steps)
+        if fixed:
+            requested, mode = self.free_timestep_s, 'automatic'
+            self.previous_targets = None
+            self.return_until_s = self.fine_until_s = -math.inf
+        elif candidate and self._difficult_contact(sim, wall_contacts, now):
             requested, mode = self.fine_timestep_s, 'difficult'
         elif candidate and contact:
             requested, mode = self.contact_timestep_s, 'contact'
             self.previous_targets = None
-        elif candidate and automatic and not guard.stability_fault:
-            requested, mode = self.free_timestep_s, 'automatic'
-        elif automatic or contact or guard.stability_fault:
+        elif legacy_auto or contact or guard.stability_fault:
             requested, mode = self.fine_timestep_s, 'fine'
             self.previous_targets = None
         else:

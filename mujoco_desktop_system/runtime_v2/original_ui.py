@@ -36,6 +36,8 @@ def install(module):
             self._runtime_notice = ''
             self._last_snapshot_key = None
             self._worker_status = None
+            self._parked_navigation_controls = None
+            self.navigation_task_observation = None
             super().__init__(xml_path, scale_to_mm, open_viewer=False, headless=headless)
             if open_viewer:
                 self.open_viewer()
@@ -57,7 +59,7 @@ def install(module):
             self.compass_fps = 15. if os.environ.get('BRONCHTWIN') == '1' else display_hz
             self._last_panel_draw_at = 0.
             self._last_panel_input = None
-            self.timer_interval_ms = 1
+            self.timer_interval_ms = 4
             self._last_frame_number = -1
 
         def _enqueue_operation(self, method, args=(), kwargs=None):
@@ -83,6 +85,7 @@ def install(module):
                 if self._worker_status is not None else original_status())
 
         def set_robot_initial_pose(self, translation_mm, rotation_rpy_deg):
+            self._parked_navigation_controls = None
             previous = self._bridge_suppress
             self._bridge_suppress = True
             try:
@@ -104,11 +107,14 @@ def install(module):
             return value
 
         def set_passive_joint_scales(self, stiffness_scale, damping_scale):
+            self._parked_navigation_controls = None
             value = super().set_passive_joint_scales(stiffness_scale, damping_scale)
             self._enqueue_operation('set_passive_joint_scales', (stiffness_scale, damping_scale))
             return value
 
         def set_navigation_failure_hold(self, enabled):
+            if enabled:
+                self._parked_navigation_controls = None
             super().set_navigation_failure_hold(enabled)
             self._enqueue_operation('set_navigation_failure_hold', (bool(enabled),))
             if not enabled: self._runtime_failed = False
@@ -122,21 +128,59 @@ def install(module):
                 return list(snapshot['state']['motor_command_values'])
             return super().get_motor_command_values()
 
+        def set_auto_navigation_action(self, action):
+            snapshot = getattr(self, 'worker_snapshot', None)
+            coordinated = bool(action and action.get('coordinated_velocity_controller'))
+            stopping = action is None and getattr(getattr(self, 'physics_panel', None), 'auto_action', None)
+            if coordinated and snapshot:
+                action = dict(action, feedback_frame=snapshot['state']['frames'])
+            super().set_auto_navigation_action(action)
+            if self._parked_navigation_controls == ():
+                self._parked_navigation_controls = self._navigation_hold_inputs()
+            if (coordinated or stopping) and snapshot and not self._bridge_suppress and self.runtime:
+                self._send_worker_input(time.perf_counter())
+
         @property
         def runtime_status_text(self):
             if self._runtime_failed:
+                error = getattr(self, 'runtime_error', None)
+                rejection = error.get('rejection', '') if isinstance(error, dict) else ''
+                if rejection.startswith('fixed_navigation_step_'):
+                    return '自动导航固定步长积分失败，已恢复上一状态并暂停。请复位后调整进给速度。'
                 return '仿真已暂停：本步未通过检查。请先复位；若仍无响应，请重新打开仿真。'
             return self._runtime_notice
 
+        def _navigation_hold_inputs(self):
+            p = self.physics_panel
+            if p.input_mode == 'gamepad':
+                return (p.input_mode,)  # raw stick and trigger inputs are checked in the packet
+            return p.input_mode, tuple(tuple(v['ctrl_vec']) for v in p.segments), float(np.clip(p.slider_val, 0., 1.))
+
         def _input_packet(self):
             p = self.physics_panel
+            # At a compliant travel stop the measured position can lie just
+            # outside the slide range. Bound the outgoing command only.
+            slide = float(p.slider_val)
+            if np.isfinite(slide):
+                slide = max(0., min(1., slide))
             gamepad = p.gamepad.read() if p.input_mode == 'gamepad' else None
             if p.input_mode == 'gamepad':
                 p.gamepad_connected = gamepad is not None
                 for index, key in enumerate(('left', 'right')):
                     p.segments[index]['ctrl_vec'] = np.asarray(gamepad[key] if gamepad else [0., 0.])
-            return encode_arrays(dict(vectors=[np.asarray(v['ctrl_vec']).tolist() for v in p.segments],
-                slider_val=p.slider_val, virtual_feed=p.virtual_feed, dragging=p.dragging,
+            vectors = [np.asarray(v['ctrl_vec']).tolist() for v in p.segments]
+            if self._parked_navigation_controls is not None:
+                # Keep the navigation timestep and wall contacts during arrival
+                # hold. Stop or a changed motor, slide or feed input releases it.
+                gamepad_motion = gamepad and (any(gamepad['left']) or any(gamepad['right']) or
+                    max(gamepad['left_trigger'], gamepad['right_trigger']) >= .05)
+                if (p.auto_action is not None or p.virtual_feed or p.dragging is not None or
+                        p.sync_zeroing or p.navigation_failure_hold or gamepad_motion or
+                        self._parked_navigation_controls != self._navigation_hold_inputs()):
+                    self._parked_navigation_controls = None
+            return encode_arrays(dict(vectors=vectors,
+                parked_navigation=self._parked_navigation_controls is not None,
+                slider_val=slide, virtual_feed=p.virtual_feed, dragging=p.dragging,
                 sync_zeroing=p.sync_zeroing, auto_action=deepcopy(p.auto_action),
                 input_mode=p.input_mode, gamepad=gamepad))
 
@@ -172,13 +216,14 @@ def install(module):
             for name in ('qpos', 'qvel', 'ctrl', 'actuator_force'):
                 getattr(d, name)[:] = state[name]
             m.body_pos[:] = state['body_pos']; m.body_quat[:] = state['body_quat']
-            # Kinematics and camera/render geometry only; no collision/solve/step.
+            # Minimal mirror kinematics for UI poses, cameras, tendons and Blender packets;
+            # skip heavy flex/COM/transmission stages unless a native MuJoCo viewer is open.
             mujoco.mj_kinematics(m, d)
-            mujoco.mj_comPos(m, d)
             mujoco.mj_camlight(m, d)
-            mujoco.mj_flex(m, d)
             mujoco.mj_tendon(m, d)
-            mujoco.mj_transmission(m, d)
+            if self.viewer is not None and self.viewer.is_running():
+                mujoco.mj_comPos(m, d)
+                mujoco.mj_flex(m, d)
             for local, remote in zip(p.segments, state['panel_segments']):
                 if p.auto_action is not None:
                     local['ctrl_vec'] = np.asarray(remote['ctrl_vec'])
@@ -195,34 +240,61 @@ def install(module):
                 self.navigation_contact_guard.stability_fault = 'physics_process_failed'
                 self._worker_status['stability_fault'] = 'physics_process_failed'
             self.step_count = state['step_count']
-            self.control_frame_complete = state['frames'] != self._last_frame_number
-            self._last_frame_number = state['frames']
+            self.navigation_task_observation = state.get('navigation_task_observation')
+            coordinated = (p.auto_action or {}).get('coordinated_velocity_controller')
+            self.control_frame_complete = (state['frames'] != self._last_frame_number
+                                           and (not coordinated or self.navigation_task_observation is not None))
+            if self.control_frame_complete:
+                self._last_frame_number = state['frames']
             self.worker_snapshot = snapshot
 
+        def hold_for_route_planning(self):
+            # Planning is synchronous. Hold at a worker boundary until the UI
+            # can send a fresh input after planning, including on a slow host.
+            event = self.runtime.request('stop', timeout=5.)
+            if not event['accepted'] and event.get('reason') == 'stale_generation':
+                event = self.runtime.request('stop', timeout=5.)
+            if not event['accepted']:
+                raise RuntimeError(f"Cannot hold simulation for planning: {event.get('reason')}")
+            self._last_input_signature = None
+
+        def _send_worker_input(self, now):
+            if self._inflight is not None:
+                return
+            if self._operations:
+                kind, payload = self._operations.popleft()
+            else:
+                if self._runtime_failed:
+                    return
+                feedback_frame = (self.physics_panel.auto_action or {}).get('feedback_frame')
+                signature = ('auto', feedback_frame)
+                heartbeat_due = now - self._last_sent_at >= .15
+                if feedback_frame is not None and signature == self._last_input_signature and not heartbeat_due:
+                    return
+                payload = self._input_packet()
+                if feedback_frame is None:
+                    signature = json.dumps(payload, sort_keys=True)
+                    if signature == self._last_input_signature and not (heartbeat_due or self.control_frame_complete):
+                        return
+                kind = 'manual'
+                payload['sent_ns'] = time.perf_counter_ns()
+            seq = self.runtime.try_send(kind, payload)
+            if seq is None:
+                if kind != 'manual':
+                    self._operations.appendleft((kind, payload))
+                return
+            self._inflight = (seq, kind, payload)
+            self._last_sent_at = now
+            if kind == 'manual':
+                self._last_input_signature = signature
+
         def step(self, steps=8):
-            if self.physics_panel.input_mode == 'ui' and not self._headless:
+            if (self.physics_panel.input_mode == 'ui' and not self._headless
+                    and not getattr(self.physics_panel, 'embedded_ui', False)):
                 module.cv2.pollKey()
             self._poll_worker()
-            packet = self._input_packet()
-            signature = json.dumps(packet, sort_keys=True)
             now = time.perf_counter()
-            if self._inflight is None:
-                operation = None
-                if self._operations:
-                    operation = self._operations.popleft()
-                elif not self._runtime_failed and (signature != self._last_input_signature
-                        or now-self._last_sent_at >= .15 or self.control_frame_complete):
-                    packet['sent_ns'] = time.perf_counter_ns()
-                    operation = ('manual', packet)
-                if operation:
-                    kind, payload = operation
-                    seq = self.runtime.try_send(kind, payload)
-                    if seq is None:
-                        if kind != 'manual': self._operations.appendleft(operation)
-                    else:
-                        self._inflight = (seq, kind, payload)
-                        self._last_sent_at = now
-                        if kind == 'manual': self._last_input_signature = signature
+            self._send_worker_input(now)
             self.presentation_due = now-self._last_presentation_at >= 1./self.presentation_fps
             sample = self._clock_sample
             if sample is None or self.data.time < sample[1]:

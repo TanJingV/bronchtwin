@@ -1,55 +1,85 @@
-"""Sync-page presentation, using the navigation/control workspace visual language."""
+"""Sync-page presentation, matching the clinical precision workbench design system."""
+from __future__ import annotations
+
 from PyQt5 import QtWidgets
-from navigation_workspace_ui import STYLE
+
+from navigation_workspace_ui import build_navigation_qss
+from workbench_i18n import get_preferences
+from workbench_style import get_theme_tokens, get_ui_scale
 
 
-STYLE = STYLE.replace('#navigationWorkspace', '#syncWorkspace') + """
-QWidget#syncWorkspace QComboBox, QWidget#syncWorkspace QSpinBox {
- background: white; border: 1px solid #D8D8DE; border-radius: 9px;
- min-height: 30px; padding: 5px 10px; selection-background-color: #0071E3;
-}
-QWidget#syncWorkspace QComboBox:disabled, QWidget#syncWorkspace QSpinBox:disabled {
- background: #F5F5F7; color: #8E8E93;
-}
-QWidget#syncWorkspace QLabel#syncPreview {
- background: #ECECF0; color: #56565C; border: 1px solid #E5E5EA; border-radius: 9px;
-}
-QWidget#syncWorkspace QPushButton#navPrimary[active="true"] {
- background: #FFF1F0; color: #C41D1D; border-color: #FFCCC7;
-}
-QWidget#syncWorkspace QPushButton#navPrimary[active="true"]:hover { background: #FFE4E1; }
-QWidget#syncWorkspace QTabWidget::pane {
- background: white; border: 1px solid #E5E5EA; border-radius: 10px;
-}
-QWidget#syncWorkspace QTabBar::tab {
- min-width: 0; padding: 8px 10px; margin: 2px; border-radius: 7px;
- color: #56565C; background: #F5F5F7;
-}
-QWidget#syncWorkspace QTabBar::tab:selected { background: #E8F2FF; color: #0066CC; }
-QWidget#syncWorkspace QTableWidget {
- background: white; alternate-background-color: #F5F5F7;
- border: 1px solid #E5E5EA; gridline-color: #E5E5EA;
- selection-background-color: #E8F2FF; selection-color: #1D1D1F;
-}
-QWidget#syncWorkspace QHeaderView::section {
- background: #F5F5F7; color: #56565C; border: none;
- border-bottom: 1px solid #E5E5EA; padding: 8px;
-}
+def build_sync_qss(theme: str = "clinical", ui_scale: float | None = None) -> str:
+    t = get_theme_tokens(theme)
+    s = get_ui_scale() if ui_scale is None else max(0.90, min(1.60, float(ui_scale)))
+
+    def sc(v: float, lo: int = 1) -> int:
+        return max(lo, int(round(v * s)))
+
+    return build_navigation_qss(theme, "#syncWorkspace", ui_scale=s) + f"""
+QWidget#syncWorkspace QComboBox, QWidget#syncWorkspace QSpinBox {{
+    background: {t['surface']}; border: 1px solid {t['border_hi']}; border-radius: {sc(6, 5)}px;
+    min-height: {sc(24, 22)}px; padding: {sc(5, 4)}px {sc(28, 25)}px {sc(5, 4)}px {sc(9, 8)}px; selection-background-color: {t['accent']};
+    selection-color: white; font-size: {sc(13, 12)}px;
+}}
+QWidget#syncWorkspace QComboBox:disabled, QWidget#syncWorkspace QSpinBox:disabled {{
+    background: {t['well']}; color: {t['text_3']};
+}}
+QWidget#syncWorkspace QLabel#syncPreview {{
+    background: {t['vp_bg']}; color: #94A3B8; border: 1px solid {t['vp_border']}; border-radius: {sc(8, 7)}px;
+}}
+QWidget#syncWorkspace QPushButton#navPrimary[active="true"] {{
+    background: {t['err_soft']}; color: {t['err']}; border-color: {t['err_line']};
+}}
+QWidget#syncWorkspace QPushButton#navPrimary[active="true"]:hover {{
+    background: {t['err']}; color: #FFFFFF; border-color: {t['err']};
+}}
+QWidget#syncWorkspace QTabWidget::pane {{
+    background: {t['surface']}; border: 1px solid {t['border']}; border-radius: {sc(8, 7)}px;
+}}
+QWidget#syncWorkspace QTabBar::tab {{
+    min-width: 0; padding: {sc(7, 6)}px {sc(12, 10)}px; margin: 2px 3px 3px 0;
+    border: 1px solid transparent; border-radius: {sc(6, 5)}px;
+    color: {t['text_2']}; background: {t['seg_track']}; font-size: {sc(13, 12)}px;
+}}
+QWidget#syncWorkspace QTabBar::tab:selected {{
+    background: {t['surface']}; color: {t['accent']};
+    border-color: {t['accent_line']}; font-weight: 700;
+}}
+QWidget#syncWorkspace QTableWidget {{
+    background: {t['surface']}; alternate-background-color: {t['well']};
+    border: 1px solid {t['border']}; gridline-color: {t['border']};
+    selection-background-color: {t['accent_soft']}; selection-color: {t['accent']};
+    font-family: "Consolas", "Microsoft YaHei UI"; font-size: {sc(12, 11)}px;
+}}
+QWidget#syncWorkspace QHeaderView::section {{
+    background: {t['well']}; color: {t['text_2']}; border: none;
+    border-bottom: 1px solid {t['border']}; padding: {sc(7, 6)}px {sc(8, 7)}px;
+    font-weight: 700; font-size: {sc(12, 11)}px;
+}}
 """
+
+
+STYLE = build_sync_qss("clinical")
 
 
 def finish_sync_workspace(tab, owner):
     """Allow prose and diagnostic controls to shrink with the side panel."""
     for widget in tab.findChildren(QtWidgets.QLabel):
         if widget in (owner.visual_teacher_preview, owner.visual_real_preview):
-            widget.setObjectName('syncPreview')
+            widget.setObjectName("syncPreview")
+            continue
+        if widget.objectName() in ("navTitle", "navBadge", "navSectionTitle"):
+            widget.setWordWrap(False)
+            widget.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Preferred)
             continue
         widget.setWordWrap(True)
         widget.setMinimumWidth(0)
-        # QFormLayout sizes its label column from sizeHint; Ignored collapses it.
-        in_form = isinstance(widget.parentWidget().layout(), QtWidgets.QFormLayout)
-        widget.setSizePolicy(QtWidgets.QSizePolicy.Preferred if in_form else QtWidgets.QSizePolicy.Ignored,
-                             QtWidgets.QSizePolicy.Preferred)
+        parent = widget.parentWidget()
+        in_form = parent is not None and isinstance(parent.layout(), QtWidgets.QFormLayout)
+        widget.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred if in_form else QtWidgets.QSizePolicy.Ignored,
+            QtWidgets.QSizePolicy.Preferred,
+        )
     owner.sync_advanced.setMinimumWidth(0)
     owner.sync_advanced.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
     owner.sync_advanced.tabBar().setExpanding(False)
@@ -57,7 +87,8 @@ def finish_sync_workspace(tab, owner):
     for table in (owner.sync_values, owner.sync_limits):
         table.setMinimumWidth(0)
         table.setAlternatingRowColors(True)
-        table.horizontalHeader().setMinimumSectionSize(110)
-        table.verticalHeader().setDefaultSectionSize(36)
-    tab.setObjectName('syncWorkspace')
-    tab.setStyleSheet(STYLE)
+        table.horizontalHeader().setMinimumSectionSize(95)
+        table.verticalHeader().setDefaultSectionSize(34)
+    owner.sync_workspace_root = tab
+    tab.setObjectName("syncWorkspace")
+    tab.setStyleSheet(build_sync_qss(get_preferences().theme))

@@ -32,8 +32,6 @@ from PyQt5.QtWidgets import QMessageBox,QTabWidget, QLabel, QPushButton,QSplitte
 from pyvistaqt import QtInteractor
 from PyQt5.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PyQt5 import QtGui
-import torch
-from legacy_segmentation.unet import Unet
 from scipy.spatial.transform import Rotation as R
 import pyvista as pv
 import serial.tools.list_ports
@@ -50,8 +48,7 @@ import vtk
 import math
 import Trio_UnifiedApi as TUA
 import cv2
-from camera_display import CameraLabelContainer, fit_camera_frame, show_camera_frame
-from torchvision import transforms
+from camera_display import CameraPairContainer, CameraLabelContainer, fit_camera_frame, show_camera_frame
 from PIL import Image
 import pyqtgraph as pg
 from motor_command_plot import build_motor_command_plot, update_motor_command_plot
@@ -68,6 +65,7 @@ from modeling_v2.native_rotation import native_rotation_vector
 from dual_camera_recording import (
     DualCameraRecordingMixin,
     inspect_video_file,
+    open_async_avi_writer,
     open_compatible_avi_writer,
 )
 from simulation_automation_mixin import (
@@ -418,7 +416,7 @@ class MujocoPhysicsControlPanel:
             self._open_ui_window()
 
     def _open_ui_window(self):
-        if self.window_open:
+        if self.window_open or getattr(self, 'embedded_ui', False):
             return
         cv2.namedWindow(self.win_name)
         cv2.setMouseCallback(self.win_name, self.mouse_callback)
@@ -905,7 +903,7 @@ class MujocoPhysicsControlPanel:
         self.segments[1]["real_angle"] = np.degrees(mujoco_quat_diff_angle(q_mid, q_tip))
 
     def draw_ui(self, cam_img=None):
-        show_window = self.input_mode == "ui"
+        show_window = self.input_mode == "ui" and not getattr(self, 'embedded_ui', False)
         if not show_window and not self.simulator.viewer_recording_enabled:
             return
         if show_window:
@@ -1075,7 +1073,7 @@ class MujocoDualScopeSimulator:
         self.t0 = time.time()
         self.step_count = 0
         self.physics_budget_s = .012
-        self.timer_interval_ms = 1
+        self.timer_interval_ms = 4
         self.presentation_fps = 15.
         self.control_steps_per_frame = MUJOCO_STEPS_PER_FRAME
         self._physics_steps_pending = 0
@@ -1119,6 +1117,7 @@ class MujocoDualScopeSimulator:
         self.navigation_contact_guard = ResponsiveContactController(
             self.model, self.data,
             project_state=self.passive_joint_controller.enforce_base_guide)
+        self._manual_feed_settings = None
         # Start in the same manual/held-feed mode as reset and normal STOP.
         # Leaving the guard in its legacy None mode enables a hard geometric
         # trial gate only on fresh startup: a compass step can exhaust the GUI
@@ -1252,6 +1251,13 @@ class MujocoDualScopeSimulator:
             return False
         return self.physics_panel.connect_gamepad()
 
+    def _restore_manual_feed_settings(self):
+        if self._manual_feed_settings is not None:
+            guard = self.navigation_contact_guard
+            force_range, guard.velocity_servo_enabled = self._manual_feed_settings
+            self.model.actuator_forcerange[guard.actuator_id] = force_range
+            self._manual_feed_settings = None
+
     def set_auto_navigation_action(self, action):
         if action is not None and self.navigation_failure_hold:
             # Only an explicit new navigation start or reset may release a
@@ -1273,14 +1279,19 @@ class MujocoDualScopeSimulator:
                 self.passive_joint_controller.set_debug_lock(self.data, False)
             # Every automatic route uses the same measured-velocity servo,
             # including actions supplied through the legacy handoff.
-            from closed_loop_navigation import FEEDBACK_FEED_FORCE_LIMIT_N
             guard = self.navigation_contact_guard
+            if self.fixed_control_period and guard.enabled and self._manual_feed_settings is None:
+                self._manual_feed_settings = (self.model.actuator_forcerange[guard.actuator_id].copy(),
+                                              guard.velocity_servo_enabled)
             guard.velocity_servo_enabled = True
-            if guard.enabled:
-                self.model.actuator_forcerange[guard.actuator_id] = [
-                    -FEEDBACK_FEED_FORCE_LIMIT_N, FEEDBACK_FEED_FORCE_LIMIT_N]
+            # Enabling velocity feedback must not expand the model's force
+            # limits. The existing servo already clamps to this actual range.
+        else:
+            self._restore_manual_feed_settings()
         self.navigation_contact_guard.set_constant_forward_speed(
-            float(action.get("forward_speed_mm_s", AUTO_FORWARD_SPEED_MM_S)) if action is not None else 0.)
+            float(action.get("forward_speed_mm_s", AUTO_FORWARD_SPEED_MM_S)) if action is not None else 0.,
+            entering_navigation=(action is not None and self.fixed_control_period
+                and self.physics_panel is not None and self.physics_panel.auto_action is None))
         if self.physics_panel is not None:
             panel = self.physics_panel
             was_auto = panel.auto_action is not None
@@ -1356,6 +1367,7 @@ class MujocoDualScopeSimulator:
         self.robot_translation_mm = translation.copy()
         self.robot_rotation_rpy_deg = rotation.copy()
 
+        self._restore_manual_feed_settings()
         mujoco.mj_setConst(self.model, self.data)
         if self.home_key_id >= 0:
             mujoco.mj_resetDataKeyframe(
@@ -2507,34 +2519,90 @@ class SegmentationWorker(QtCore.QObject):
     resultReady = QtCore.pyqtSignal(object, list)
     errorOccurred = QtCore.pyqtSignal(str)
     finished = QtCore.pyqtSignal()
+    # sigmoid(x) > 0.05  <=>  x > ln(0.05 / 0.95)
+    _LOGIT_THRESH = -2.9444389791664403
 
     def __init__(self, weights_path, frame_queue, img_size=400, parent=None):
         super().__init__(parent)
+        import torch
+
         self.weights_path = weights_path
         self.frame_queue = frame_queue
-        self.img_size = img_size
+        self.img_size = int(img_size)
         self._running = False
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-        self.transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Resize((img_size, img_size)),
-            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
-        ])
+        self.use_amp = self.device.type == "cuda"
         self.model = None
+
+    def load_model(self):
+        import torch
+        from legacy_segmentation.unet import Unet
+
+        print(f"正在加载分割模型: {self.weights_path} ({self.device}) ...")
+        model = Unet(3, 1)
+        try:
+            state = torch.load(self.weights_path, map_location=self.device, weights_only=True)
+        except TypeError:
+            state = torch.load(self.weights_path, map_location=self.device)
+        model.load_state_dict(state)
+        model.eval()
+        if self.use_amp:
+            torch.backends.cudnn.benchmark = True
+            model = model.to(device=self.device, memory_format=torch.channels_last)
+            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+                dummy = torch.zeros(
+                    (1, 3, self.img_size, self.img_size),
+                    device=self.device,
+                    dtype=torch.float16,
+                ).to(memory_format=torch.channels_last)
+                _ = model(dummy)
+            torch.cuda.synchronize(self.device)
+        else:
+            model = model.to(device=self.device)
+        self.model = model
+        print("模型加载成功，开始推理循环。")
+
+    def infer_frame(self, frame_bgr):
+        import torch
+        import torch.nn.functional as F
+
+        with torch.inference_mode():
+            bgr_contig = np.ascontiguousarray(frame_bgr)
+            tensor_u8 = torch.from_numpy(bgr_contig).to(self.device)
+            chw = tensor_u8.permute(2, 0, 1).flip(0).unsqueeze(0).to(dtype=torch.float32)
+            if chw.shape[-2:] != (self.img_size, self.img_size):
+                chw = F.interpolate(
+                    chw,
+                    size=(self.img_size, self.img_size),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+            chw.mul_(2.0 / 255.0).sub_(1.0)
+            if self.use_amp:
+                inp = chw.to(dtype=torch.float16, memory_format=torch.channels_last)
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    logits = self.model(inp)
+            else:
+                logits = self.model(chw)
+            mask = (logits[0, 0] > self._LOGIT_THRESH).to(dtype=torch.uint8).mul_(255).cpu().numpy()
+
+        num_labels, _labels, stats, centroids_data = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        found_centroids = []
+        h_img, w_img = mask.shape
+        for i in range(1, num_labels):
+            if stats[i, cv2.CC_STAT_AREA] < 20:
+                continue
+            cx, cy = centroids_data[i]
+            found_centroids.append((cx / w_img, cy / h_img))
+        return mask, found_centroids
 
     @QtCore.pyqtSlot()
     def process_loop(self):
         # 延迟加载分割模型，避免启动时阻塞主界面。
         if self.model is None:
             try:
-                print(f"正在加载分割模型: {self.weights_path} ...")
-                self.model = Unet(3, 1)
-                state = torch.load(self.weights_path, map_location=self.device)
-                self.model.load_state_dict(state)
-                self.model.to(self.device)
-                self.model.eval()
-                print("模型加载成功，开始推理循环。")
+                self.load_model()
             except Exception as e:
                 print(f"[严重错误] 模型加载失败: {e}")
                 import traceback
@@ -2544,9 +2612,10 @@ class SegmentationWorker(QtCore.QObject):
                 return
 
         self._running = True
+        min_period_s = 1.0 / 30.0
 
         while self._running:
-            start_time = time.time()
+            start_time = time.perf_counter()
 
             try:
                 # 1. 获取图像帧。
@@ -2556,36 +2625,14 @@ class SegmentationWorker(QtCore.QObject):
 
             try:
                 # 2. 执行分割推理与质心分析。
-                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                img_pil = Image.fromarray(rgb)
-                inp = self.transform(img_pil).unsqueeze(0).to(self.device)
-
-                with torch.no_grad():
-                    logits = self.model(inp)
-                    prob = torch.sigmoid(logits)[0, 0].cpu().numpy()
-
-                mask = (prob > 0.05).astype(np.uint8) * 255
-
-                # 说明已清理。
-                num_labels, labels, stats, centroids_data = cv2.connectedComponentsWithStats(mask, connectivity=8)
-                found_centroids = []
-                h_img, w_img = mask.shape
-                for i in range(1, num_labels):
-                    area = stats[i, cv2.CC_STAT_AREA]
-                    if area < 20: continue
-                    cx, cy = centroids_data[i]
-                    found_centroids.append((cx / w_img, cy / h_img))
-
-                # 3. 鍙戦€佺粨鏋?
+                mask, found_centroids = self.infer_frame(frame_bgr)
+                # 3. 发送结果。
                 self.resultReady.emit(mask, found_centroids)
-
             except Exception as e:
                 print(f"Error: {e}")
 
-            # 说明已清理。
-            # 说明已清理。
-            elapsed = time.time() - start_time
-            sleep_time = 0.05 - elapsed
+            elapsed = time.perf_counter() - start_time
+            sleep_time = min_period_s - elapsed
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
@@ -2596,65 +2643,90 @@ class SegmentationWorker(QtCore.QObject):
 
 
 class SquareInteractorContainer(QtWidgets.QWidget):
-    """Container that keeps QtInteractor square."""
-
-
+    """Dark optical housing with raster header bar + 1:1 square VTK interactor."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.frame = QtWidgets.QFrame(self)
+        self.frame.setObjectName("cameraFrame")
+        self.header_bar = QtWidgets.QFrame(self.frame)
         self.interactor = QtInteractor(self)
+        self.interactor.setStyleSheet("border: none; background: #000000;")
         self.interactor.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
                                       QtWidgets.QSizePolicy.Fixed)
-
-        # 说明已清理。
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                            QtWidgets.QSizePolicy.Expanding)
 
     def resizeEvent(self, event):
+        from camera_display import scope_housing_metrics
         w = self.width()
         h = self.height()
-        side = min(w, h)
-        x = (w - side) // 2
-        y = (h - side) // 2
+        header_h, inset = scope_housing_metrics(w)
+        inner = max(1, min(w - 2 * inset, h - header_h - inset))
+        card_w = inner + 2 * inset
+        card_h = inner + header_h + inset
+        cx = (w - card_w) // 2
+        cy = (h - card_h) // 2
 
-        self.interactor.setGeometry(x, y, side, side)
+        self.frame.setGeometry(cx, cy, card_w, card_h)
+        self.header_bar.setGeometry(1, 1, max(1, card_w - 2), header_h - 1)
+        self.interactor.setGeometry(cx + inset, cy + header_h, inner, inner)
         super().resizeEvent(event)
 
 
-class MujocoLungPickWindow(QtWidgets.QWidget):
+class MujocoLungPickWindow(QtWidgets.QDialog):
+    """Independent top-level dialog for picking simulated EM landmarks."""
+
     def __init__(self, mesh, point_callback, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, Qt.Window)
         self.mesh = mesh
         self.point_callback = point_callback
         self.current_point = None
         self.point_actor = None
+        self._force_close = False
         self.setWindowTitle("MuJoCo 肺部电磁点采集")
-        self.resize(920, 720)
+        self.resize(900, 680)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
-        header = QLabel("在 MuJoCo 肺部模型上点击，更新当前虚拟电磁定位点。")
+        top = QHBoxLayout()
+        header = QLabel("在 MuJoCo 肺部模型上右键或按 P 点击，更新当前虚拟电磁定位点。")
         header.setObjectName("sectionTitle")
-        layout.addWidget(header)
-
+        top.addWidget(header, 1)
         self.coord_label = QLabel("当前点: 未采集")
         self.coord_label.setObjectName("statusPill")
-        layout.addWidget(self.coord_label)
+        top.addWidget(self.coord_label)
+        close_btn = QPushButton("关闭窗口")
+        close_btn.clicked.connect(self.hide)
+        top.addWidget(close_btn)
+        layout.addLayout(top)
 
-        self.plotter = QtInteractor(self)
-        layout.addWidget(self.plotter, 1)
+        frame = QtWidgets.QFrame(self)
+        frame.setObjectName("anatomyFrame")
+        fl = QVBoxLayout(frame)
+        fl.setContentsMargins(4, 4, 4, 4)
+        self.plotter = QtInteractor(frame)
+        self.plotter.setStyleSheet("border: none; background: #FFFFFF;")
+        self.plotter.set_background("#FFFFFF")
+        fl.addWidget(self.plotter, 1)
+        layout.addWidget(frame, 1)
+
         from mujoco_desktop_system.rendering_v2.profiles import add_lung_overview
         add_lung_overview(self.plotter, self.mesh, picking=True)
-        self.plotter.add_axes()
+        try:
+            self.plotter.add_axes(color="#1E293B")
+        except TypeError:
+            self.plotter.add_axes()
         self.plotter.reset_camera()
         self._enable_picking()
 
     def _enable_picking(self):
         self.plotter.enable_point_picking(
             callback=self._on_point_picked,
-            show_message=True,
+            show_message=False,
             use_picker=True,
             show_point=False,
         )
@@ -2681,177 +2753,78 @@ class MujocoLungPickWindow(QtWidgets.QWidget):
         self.point_callback(point)
 
     def closeEvent(self, event):
+        if not self._force_close:
+            self.hide()
+            event.ignore()
+            return
         try:
             self.plotter.close()
         except Exception:
             pass
+        self.deleteLater()
         super().closeEvent(event)
 
 
 def apply_product_style(app):
-    app.setStyle("Fusion")
-    app.setStyleSheet("""
-        QWidget {
-            font-family: "SF Pro Display", "Segoe UI", "Microsoft YaHei UI";
-            font-size: 13px;
-            color: #1D1D1F;
-        }
-        QMainWindow, QDialog {
-            background: #F5F5F7;
-        }
-        QLabel#heroTitle {
-            font-size: 30px;
-            font-weight: 700;
-            letter-spacing: -0.5px;
-            color: #111113;
-        }
-        QLabel#heroSubtitle {
-            font-size: 14px;
-            line-height: 1.4;
-            color: #6E6E73;
-        }
-        QLabel#sectionTitle {
-            font-size: 15px;
-            font-weight: 700;
-            color: #1D1D1F;
-        }
-        QLabel#statusPill {
-            padding: 7px 12px;
-            border-radius: 14px;
-            background: #E8F2FF;
-            color: #0066CC;
-            font-weight: 600;
-        }
-        QTabWidget::pane {
-            border: 1px solid #E5E5EA;
-            border-radius: 18px;
-            background: rgba(255, 255, 255, 0.92);
-            top: -1px;
-        }
-        QTabBar::tab {
-            min-width: 86px;
-            padding: 9px 18px;
-            margin: 4px 3px;
-            border-radius: 12px;
-            background: transparent;
-            color: #6E6E73;
-            font-weight: 600;
-        }
-        QTabBar::tab:selected {
-            background: #FFFFFF;
-            color: #111113;
-            border: 1px solid #E5E5EA;
-        }
-        QPushButton {
-            min-height: 30px;
-            padding: 7px 14px;
-            border-radius: 10px;
-            border: 1px solid #D8D8DE;
-            background: #FFFFFF;
-            color: #1D1D1F;
-            font-weight: 600;
-        }
-        QPushButton:hover {
-            background: #F9F9FB;
-            border-color: #BFC0C8;
-        }
-        QPushButton:pressed {
-            background: #ECECF0;
-        }
-        QPushButton:checked, QPushButton#primaryButton {
-            background: #0071E3;
-            border-color: #0071E3;
-            color: white;
-        }
-        QPushButton#dangerButton {
-            background: #FFF1F0;
-            border-color: #FFCCC7;
-            color: #C41D1D;
-        }
-        QPushButton#modeCard {
-            text-align: left;
-            min-height: 120px;
-            padding: 18px;
-            border-radius: 22px;
-            border: 1px solid #E5E5EA;
-            background: #FFFFFF;
-            font-size: 15px;
-        }
-        QPushButton#modeCard:checked {
-            border: 2px solid #0071E3;
-            background: #F0F7FF;
-            color: #003A75;
-        }
-        QComboBox, QLineEdit {
-            min-height: 30px;
-            padding: 5px 10px;
-            border-radius: 9px;
-            border: 1px solid #D8D8DE;
-            background: #FFFFFF;
-            selection-background-color: #0071E3;
-        }
-        QCheckBox {
-            spacing: 7px;
-            color: #3A3A3C;
-        }
-        QSplitter::handle {
-            background: #E5E5EA;
-        }
-        QFrame#glassCard {
-            background: rgba(255, 255, 255, 0.92);
-            border: 1px solid #E5E5EA;
-            border-radius: 24px;
-        }
-        QFrame#toolbarCard {
-            background: #FFFFFF;
-            border: 1px solid #E5E5EA;
-            border-radius: 18px;
-        }
-    """)
+    from workbench_style import apply_workbench_style
+    apply_workbench_style(app)
 
 
 class StartupEnvironmentDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
+        from workbench_i18n import tr
+        from workbench_components import BrandMark
+        from workbench_style import apply_native_window_icon, get_application_icon
         self.selected_environment = "real"
         self.selected_mujoco_xml = DEFAULT_MUJOCO_XML
         self.setObjectName("startupDialog")
-        self.setWindowTitle("支气管镜 VLA 控制中心")
+        self.setWindowTitle(tr("startup_window_title"))
+        self.setWindowIcon(get_application_icon())
         self.setModal(True)
-        self.resize(760, 500)
+        self.resize(780, 500)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 28, 28, 28)
-        root.setSpacing(18)
+        root.setContentsMargins(24, 24, 24, 24)
+        root.setSpacing(14)
 
         card = QtWidgets.QFrame()
         card.setObjectName("glassCard")
         shadow = QtWidgets.QGraphicsDropShadowEffect(card)
-        shadow.setBlurRadius(36)
-        shadow.setOffset(0, 14)
-        shadow.setColor(QColor(0, 0, 0, 38))
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 10)
+        shadow.setColor(QColor(15, 23, 42, 32))
         card.setGraphicsEffect(shadow)
         root.addWidget(card)
 
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(34, 32, 34, 30)
-        layout.setSpacing(18)
+        layout.setContentsMargins(32, 28, 32, 26)
+        layout.setSpacing(16)
 
-        title = QLabel("支气管镜控制中心")
+        kicker_row = QHBoxLayout()
+        kicker_row.setSpacing(8)
+        kicker_row.addWidget(BrandMark(card))
+        kicker = QLabel(tr("startup_kicker"))
+        kicker.setObjectName("heroKicker")
+        kicker_row.addWidget(kicker)
+        kicker_row.addStretch(1)
+        layout.addLayout(kicker_row)
+
+        title = QLabel(tr("startup_title"))
         title.setObjectName("heroTitle")
-        subtitle = QLabel("请选择运行环境。真实环境使用 NDI、MC 控制器和实体相机；MuJoCo 仿真环境会替换传感器数据并打开仿真窗口。")
+        subtitle = QLabel(tr("startup_subtitle"))
         subtitle.setObjectName("heroSubtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(title)
         layout.addWidget(subtitle)
 
         cards = QHBoxLayout()
-        cards.setSpacing(16)
-        self.real_btn = QPushButton("真实环境\n\n连接 NDI 跟踪器、MC 控制器和实体相机。")
+        cards.setSpacing(14)
+        self.real_btn = QPushButton(tr("startup_real_card"))
         self.real_btn.setObjectName("modeCard")
         self.real_btn.setCheckable(True)
         self.real_btn.setChecked(True)
-        self.sim_btn = QPushButton("MuJoCo 仿真\n\n使用 MuJoCo 模型作为虚拟传感器，并打开仿真窗口。")
+        self.sim_btn = QPushButton(tr("startup_sim_card"))
         self.sim_btn.setObjectName("modeCard")
         self.sim_btn.setCheckable(True)
         group = QtWidgets.QButtonGroup(self)
@@ -2860,25 +2833,31 @@ class StartupEnvironmentDialog(QtWidgets.QDialog):
         group.addButton(self.sim_btn)
         self.real_btn.clicked.connect(lambda: self._set_mode("real"))
         self.sim_btn.clicked.connect(lambda: self._set_mode("simulation"))
-        cards.addWidget(self.real_btn)
-        cards.addWidget(self.sim_btn)
+        cards.addWidget(self.real_btn, 1)
+        cards.addWidget(self.sim_btn, 1)
         layout.addLayout(cards)
 
-        model_row = QHBoxLayout()
-        model_label = QLabel("仿真模型")
-        model_label.setObjectName("sectionTitle")
+        model_frame = QtWidgets.QFrame()
+        model_frame.setObjectName("recessedWell")
+        model_row = QHBoxLayout(model_frame)
+        model_row.setContentsMargins(14, 10, 14, 10)
+        model_row.setSpacing(12)
+        model_label = QLabel(tr("startup_model"))
+        model_label.setObjectName("fieldLabel")
         self.model_combo = QComboBox()
         self._populate_models()
         model_row.addWidget(model_label)
         model_row.addWidget(self.model_combo, 1)
-        layout.addLayout(model_row)
+        layout.addWidget(model_frame)
 
         actions = QHBoxLayout()
-        actions.addStretch()
-        self.cancel_btn = QPushButton("退出")
+        actions.setSpacing(10)
+        actions.addStretch(1)
+        self.cancel_btn = QPushButton(tr("startup_exit"))
         self.cancel_btn.clicked.connect(self.reject)
-        self.start_btn = QPushButton("进入工作台")
+        self.start_btn = QPushButton(tr("startup_enter"))
         self.start_btn.setObjectName("primaryButton")
+        self.start_btn.setMinimumWidth(140)
         self.start_btn.clicked.connect(self.accept)
         actions.addWidget(self.cancel_btn)
         actions.addWidget(self.start_btn)
@@ -2904,6 +2883,11 @@ class StartupEnvironmentDialog(QtWidgets.QDialog):
         self.real_btn.setChecked(mode == "real")
         self.sim_btn.setChecked(mode == "simulation")
         self.model_combo.setEnabled(mode == "simulation")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        from workbench_style import apply_native_window_icon
+        apply_native_window_icon(self)
 
     def accept(self):
         self.selected_mujoco_xml = self.model_combo.currentData() or DEFAULT_MUJOCO_XML
@@ -2950,7 +2934,10 @@ class MainWindow(
     def __init__(self, data_queue: Queue, initial_environment="real", initial_mujoco_xml=None):
         super().__init__()
         self._is_closing = False
+        from workbench_style import get_application_icon, set_windows_app_user_model_id
+        set_windows_app_user_model_id()
         self.setWindowTitle("支气管镜控制中心")
+        self.setWindowIcon(get_application_icon())
         self.setMinimumSize(960, 640)
         self.data_queue = data_queue
         self.initial_environment = initial_environment
@@ -3113,457 +3100,1052 @@ class MainWindow(
 
 
     def setup_ui(self):
-        # 左侧显示 3D 模型，右侧放置标定、控制与仿真控件。
-        splitter =QSplitter(QtCore.Qt.Horizontal)
+        from workbench_i18n import get_preferences, tr
+        from workbench_components import (
+            InstrumentTopBar, ScopeBadgeOverlay, ViewportHudOverlay, WorkflowStepper,
+        )
+        from navigation_workspace_ui import ResponsiveGrid
 
-        # 左侧 PyVista 交互窗口。
-        self.plotter = QtInteractor(self)
+        self._ui_prefs = get_preferences()
+        self.setWindowTitle(tr("app_title"))
+
+        # 1. 精密仪器顶栏 (50px)：工况指示 | 居中带图标分段导航 | 呼吸/复位/设置
+        self.instrument_top_bar = InstrumentTopBar(self)
+        self.instrument_top_bar.settings_requested.connect(self.open_settings_dialog)
+        self.instrument_top_bar.reset_requested.connect(self.reset_simulation_environment)
+        self.instrument_top_bar.breathing_toggled.connect(self._on_topbar_breathing_toggled)
+        self.addToolBar(Qt.TopToolBarArea, self.instrument_top_bar)
+
+        # 2. 主体双栏区：左 42% 光学级 3D 解剖视窗 | 右 58% 五大精密任务区
+        splitter = QSplitter(QtCore.Qt.Horizontal)
+
+        self.anatomy_shell = QtWidgets.QWidget(self)
+        self.anatomy_shell.setObjectName("anatomyShell")
+        shell_layout = QVBoxLayout(self.anatomy_shell)
+        shell_layout.setContentsMargins(10, 10, 8, 10)
+        shell_layout.setSpacing(0)
+        self.anatomy_frame = QtWidgets.QFrame(self.anatomy_shell)
+        self.anatomy_frame.setObjectName("anatomyFrame")
+        frame_layout = QVBoxLayout(self.anatomy_frame)
+        frame_layout.setContentsMargins(4, 4, 4, 4)
+        frame_layout.setSpacing(0)
+
+        self.plotter = QtInteractor(self.anatomy_frame)
+        self.plotter.setStyleSheet("border: none; background: #FFFFFF;")
         self.add_example_mesh()
-        splitter.addWidget(self.plotter)
 
+        from bronchial_anatomy import BronchialAnatomyClassifier
+        try:
+            iges_file = self._resolve_centerline_iges_path()
+        except Exception:
+            iges_file = None
+        self._anatomy_classifier = BronchialAnatomyClassifier(iges_file)
 
+        self.viewport_hud = ViewportHudOverlay(self.plotter)
+        self.viewport_hud.layer_toggled.connect(self._on_viewport_layer_toggled)
+        self.viewport_hud.reset_camera_requested.connect(self._reset_anatomy_camera)
+        self.viewport_hud.set_visible(bool(self._ui_prefs.data.get("show_scope_hud", True)))
+        frame_layout.addWidget(self.plotter, 1)
+        shell_layout.addWidget(self.anatomy_frame, 1)
+        splitter.addWidget(self.anatomy_shell)
 
-        # 右侧控制面板。
-        tab_widget = QTabWidget()
+        # 右侧五页工作区（由顶部居中带图标分段栏驱动，保留完整 QTabWidget 结构）
+        tab_widget = self.workspace_tabs = QTabWidget()
+        tab_widget.setObjectName("workbenchPages")
         tab_widget.setMinimumWidth(340)
         tab_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         tab_widget.tabBar().setExpanding(False)
         tab_widget.tabBar().setUsesScrollButtons(True)
-        # Tab 1: 标定相关控件。
-        tab1 = QWidget()
-        tab1_layout = QVBoxLayout(tab1)
-        tab1_layout.setAlignment(QtCore.Qt.AlignTop)
-        # Expanding respiratory settings must grow scrollable content, not
-        # the main window's minimum height or compress calibration controls.
-        tab1_layout.setSizeConstraint(QtWidgets.QLayout.SetMinAndMaxSize)
+        tab_widget.tabBar().hide()
+        self.instrument_top_bar.page_selected.connect(tab_widget.setCurrentIndex)
+        tab_widget.currentChanged.connect(self.instrument_top_bar.set_current_page)
+        tab_widget.currentChanged.connect(self._on_workspace_tab_changed)
+
+        # ── Tab 1: 标定（三步可视化向导 + 单行 NDI/呼吸卡 + 精密 3×3 表格矩阵） ──
+        tab1 = self._calibration_tab = QWidget()
+        tab1_layout = self._calibration_layout = QVBoxLayout(tab1)
+        tab1_layout.setContentsMargins(10, 10, 12, 12)
+        tab1_layout.setSpacing(10)
         self.calibration_scroll = QtWidgets.QScrollArea()
         self.calibration_scroll.setObjectName("calibrationScroll")
         self.calibration_scroll.setWidgetResizable(True)
         self.calibration_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.calibration_scroll.setWidget(tab1)
-        tab_widget.addTab(self.calibration_scroll, "标定")
-        self._add_simulation_reset_control(tab1_layout)
-        # COM 口。
-        self.com_label = QtWidgets.QLabel("选择 COM 口")
+        tab_widget.addTab(self.calibration_scroll, tr("tab_calibration"))
+
+        self.calibration_stepper = WorkflowStepper(tab1)
+        tab1_layout.addWidget(self.calibration_stepper)
+
+        # Step 1: 单行 NDI 串口 + 呼吸参数折叠按钮（与 v2 示意图 1:1 一致）
+        ndi_card = QtWidgets.QFrame()
+        ndi_card.setObjectName("toolbarCard")
+        connection_row = QHBoxLayout(ndi_card)
+        connection_row.setContentsMargins(12, 9, 12, 9)
+        connection_row.setSpacing(8)
+        self.com_label = QtWidgets.QLabel(tr("ndi_port"))
+        self.com_label.setObjectName("fieldLabel")
         self.comComboBox = QComboBox()
+        self.comComboBox.setMinimumWidth(0)
+        self.comComboBox.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.refresh_ports()
-        tab1_layout.addWidget(self.com_label)
-        tab1_layout.addWidget(self.comComboBox)
-
-        #connection
-        self.ndi_connect_button = QPushButton("连接 NDI")
+        connection_row.addWidget(self.com_label)
+        connection_row.addWidget(self.comComboBox, 1)
+        self.ndi_connect_button = QPushButton(tr("ndi_connect"))
         self.ndi_connect_button.clicked.connect(self.toggle_connection)
-        tab1_layout.addWidget(self.ndi_connect_button)
+        connection_row.addWidget(self.ndi_connect_button)
+        self.breathing_settings_button = QPushButton("▸ " + tr("expand_params"))
+        self.breathing_settings_button.setCheckable(True)
+        connection_row.addWidget(self.breathing_settings_button)
+        tab1_layout.addWidget(ndi_card)
 
-        # 选择主界面 3D 肺部模型上的 3 个虚拟标记点。
-        group_box = QtWidgets.QGroupBox("模型点选择")
-        group_layout = QtWidgets.QHBoxLayout(group_box)
-        self.select_points_button = QPushButton("选择模型点")
-        self.select_points_button.setMinimumSize(60, 100)
+        self._add_simulation_reset_control(tab1_layout)
+
+        # Step 2: 空间配准点对采集卡（带水平行分隔线的精密 3×3 表格矩阵 + FRE 徽章）
+        reg_card = QtWidgets.QFrame()
+        reg_card.setObjectName("glassCard")
+        reg_layout = QVBoxLayout(reg_card)
+        reg_layout.setContentsMargins(14, 12, 14, 12)
+        reg_layout.setSpacing(10)
+
+        reg_hdr = QHBoxLayout()
+        reg_hdr.setSpacing(8)
+        self.reg_title_lbl = QLabel(tr("reg_title"))
+        self.reg_title_lbl.setObjectName("sectionTitle")
+        reg_hdr.addWidget(self.reg_title_lbl)
+        self.reg_fre_badge = QLabel("FRE — mm")
+        self.reg_fre_badge.setObjectName("statusPill")
+        reg_hdr.addWidget(self.reg_fre_badge)
+        reg_hdr.addStretch(1)
+        self.reg_unit_lbl = QLabel(tr("reg_unit"))
+        self.reg_unit_lbl.setObjectName("parameterHint")
+        reg_hdr.addWidget(self.reg_unit_lbl)
+        reg_layout.addLayout(reg_hdr)
+
+        def _row_divider():
+            d = QtWidgets.QFrame()
+            d.setObjectName("tableDivider")
+            return d
+
+        # 子卡 A: 3D 模型虚拟标记点 3×3 精密表
+        model_well = QtWidgets.QFrame()
+        model_well.setObjectName("recessedWell")
+        model_v = QVBoxLayout(model_well)
+        model_v.setContentsMargins(10, 9, 10, 9)
+        model_v.setSpacing(6)
+        m_top = QHBoxLayout()
+        self.model_pts_title_lbl = QLabel(tr("model_pts_title"))
+        self.model_pts_title_lbl.setObjectName("fieldLabel")
+        m_top.addWidget(self.model_pts_title_lbl, 1)
+        self.select_points_button = QPushButton(tr("select_model_pts"))
+        self.select_points_button.setObjectName("chipButton")
         self.select_points_button.clicked.connect(self.select_points)
-        group_layout.addWidget(self.select_points_button)
+        m_top.addWidget(self.select_points_button)
+        model_v.addLayout(m_top)
 
-        # 3x3 坐标网格，显示 3 个点的 X/Y/Z。
-        grid_widget = QWidget()
-        grid_layout = QVBoxLayout(grid_widget)
-
-        # 使用 QGridLayout 排列 3 行 3 列。
         coord_grid = QtWidgets.QGridLayout()
+        coord_grid.setContentsMargins(0, 2, 0, 0)
+        coord_grid.setHorizontalSpacing(8)
+        coord_grid.setVerticalSpacing(4)
+        for col_idx, head in enumerate(("点", "X", "Y", "Z")):
+            h_lbl = QLabel(head)
+            h_lbl.setObjectName("parameterHint")
+            h_lbl.setAlignment(Qt.AlignRight if col_idx > 0 else Qt.AlignLeft)
+            coord_grid.addWidget(h_lbl, 0, col_idx)
+        coord_grid.addWidget(_row_divider(), 1, 0, 1, 4)
         self.coord_labels = []
-
-        # 创建 3 个点的 X/Y/Z 标签。
         for i in range(3):
+            grid_row = 2 + i * 2
+            p_tag = QLabel(f"P{i + 1}")
+            p_tag.setObjectName("pointTag")
+            coord_grid.addWidget(p_tag, grid_row, 0)
             row_labels = []
-            for j, coord in enumerate(["X", "Y", "Z"]):
-                label = QLabel(f"P{i + 1}_{coord}: N/A")
-                coord_grid.addWidget(label, i, j)
+            for j in range(3):
+                label = QLabel("—")
+                label.setObjectName("parameterValue")
+                label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                coord_grid.addWidget(label, grid_row, j + 1)
                 row_labels.append(label)
             self.coord_labels.append(row_labels)
+            if i < 2:
+                coord_grid.addWidget(_row_divider(), grid_row + 1, 0, 1, 4)
+        for c in (1, 2, 3):
+            coord_grid.setColumnStretch(c, 1)
+        model_v.addLayout(coord_grid)
 
-        # 将坐标网格放入容器。
-        grid_container = QWidget()
-        grid_container.setLayout(coord_grid)
-        group_layout.addWidget(grid_container)
+        # 子卡 B: NDI 电磁实测标记点 3×3 精密表
+        em_well = QtWidgets.QFrame()
+        em_well.setObjectName("recessedWell")
+        em_v = QVBoxLayout(em_well)
+        em_v.setContentsMargins(10, 9, 10, 9)
+        em_v.setSpacing(6)
+        e_top = QHBoxLayout()
+        self.em_pts_title_lbl = QLabel(tr("em_pts_title"))
+        self.em_pts_title_lbl.setObjectName("fieldLabel")
+        e_top.addWidget(self.em_pts_title_lbl, 1)
+        self.em_pts_hint_lbl = QLabel(tr("em_pts_hint"))
+        self.em_pts_hint_lbl.setObjectName("parameterHint")
+        e_top.addWidget(self.em_pts_hint_lbl)
+        em_v.addLayout(e_top)
 
-        # 加入标定页。
-        tab1_layout.addWidget(group_box)
-
-        group_box2 = QtWidgets.QGroupBox("电磁定位点")
-        group_layout2 = QtWidgets.QHBoxLayout(group_box2)
-
-        # 记录 3 个电磁定位点。
-        button_container = QWidget()
-        button_layout = QVBoxLayout(button_container)
-        self.button1 = QPushButton("记录标记点 1")
-        self.button2 = QPushButton("记录标记点 2")
-        self.button3 = QPushButton("记录标记点 3")
+        coord_grid2 = QtWidgets.QGridLayout()
+        coord_grid2.setContentsMargins(0, 2, 0, 0)
+        coord_grid2.setHorizontalSpacing(8)
+        coord_grid2.setVerticalSpacing(4)
+        for col_idx, head in enumerate(("动作", "X", "Y", "Z")):
+            h_lbl = QLabel(head)
+            h_lbl.setObjectName("parameterHint")
+            h_lbl.setAlignment(Qt.AlignRight if col_idx > 0 else Qt.AlignLeft)
+            coord_grid2.addWidget(h_lbl, 0, col_idx)
+        coord_grid2.addWidget(_row_divider(), 1, 0, 1, 4)
+        self.button1 = QPushButton(tr("rec_p1"))
+        self.button2 = QPushButton(tr("rec_p2"))
+        self.button3 = QPushButton(tr("rec_p3"))
         self.button1.clicked.connect(self.record_points_1)
         self.button2.clicked.connect(self.record_points_2)
         self.button3.clicked.connect(self.record_points_3)
-        button_layout.addWidget(self.button1)
-        button_layout.addWidget(self.button2)
-        button_layout.addWidget(self.button3)
-        group_layout2.addWidget(button_container)
-
-        # 3x3 坐标网格，显示电磁点坐标。
-        coord_grid2 = QtWidgets.QGridLayout()
         self.coord_labels2 = []
-        for i in range(3):
+        for i, btn in enumerate((self.button1, self.button2, self.button3)):
+            grid_row = 2 + i * 2
+            btn.setObjectName("chipButton")
+            coord_grid2.addWidget(btn, grid_row, 0)
             row_labels = []
-            for j, label_text in enumerate(["X", "Y", "Z"]):
-                label = QLabel(f"P{i + 1}_{label_text}: 0")
-                coord_grid2.addWidget(label, i, j)
+            for j in range(3):
+                label = QLabel("—")
+                label.setObjectName("parameterValue")
+                label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                coord_grid2.addWidget(label, grid_row, j + 1)
                 row_labels.append(label)
             self.coord_labels2.append(row_labels)
-        grid_container2 = QWidget()
-        grid_container2.setLayout(coord_grid2)
-        group_layout2.addWidget(grid_container2)
+            if i < 2:
+                coord_grid2.addWidget(_row_divider(), grid_row + 1, 0, 1, 4)
+        for c in (1, 2, 3):
+            coord_grid2.setColumnStretch(c, 1)
+        em_v.addLayout(coord_grid2)
 
-        # 加入标定页。
-        tab1_layout.addWidget(group_box2)
-        # 配准并计算刚体变换矩阵。
-        self.comput_button = QPushButton("配准")
-        self.comput_button.clicked.connect(self.Kabsch_computer)
-        tab1_layout.addWidget(self.comput_button)
+        reg_layout.addWidget(ResponsiveGrid([model_well, em_well], 300, 2))
+        reg_layout.addWidget(_row_divider())
+
+        # 实时实/虚坐标对照 + 克制比例的配准主操作按钮
+        reg_foot = QHBoxLayout()
+        reg_foot.setSpacing(12)
+        coords_col = QVBoxLayout()
+        coords_col.setSpacing(3)
+
         coord_display_layout = QHBoxLayout()
-        self.actual_point_label = QLabel("实际点")
-        self.actual_point_label.setAlignment(QtCore.Qt.AlignCenter)
-        coord_display_layout.addWidget(self.actual_point_label)
+        coord_display_layout.setSpacing(8)
+        self.actual_point_label = QLabel(tr("actual_pt"))
+        self.actual_point_label.setObjectName("fieldLabel")
         self.x_label = QLabel("X: 0.00")
         self.y_label = QLabel("Y: 0.00")
         self.z_label = QLabel("Z: 0.00")
-
-        # 居中显示坐标。
-        self.x_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.y_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.z_label.setAlignment(QtCore.Qt.AlignCenter)
-
+        for lbl in (self.x_label, self.y_label, self.z_label):
+            lbl.setObjectName("parameterValue")
+        coord_display_layout.addWidget(self.actual_point_label)
         coord_display_layout.addWidget(self.x_label)
         coord_display_layout.addWidget(self.y_label)
         coord_display_layout.addWidget(self.z_label)
+        coord_display_layout.addStretch(1)
+        coords_col.addLayout(coord_display_layout)
 
-        # 显示真实点坐标。
-        tab1_layout.addLayout(coord_display_layout)
         coord_display_layout2 = QHBoxLayout()
-
-        self.actual_point_label2 = QLabel("虚拟点")
-        self.actual_point_label2.setAlignment(QtCore.Qt.AlignCenter)
-        coord_display_layout2.addWidget(self.actual_point_label2)
+        coord_display_layout2.setSpacing(8)
+        self.actual_point_label2 = QLabel(tr("virtual_pt"))
+        self.actual_point_label2.setObjectName("fieldLabel")
         self.xx_label = QLabel("X: 0.00")
         self.yy_label = QLabel("Y: 0.00")
         self.zz_label = QLabel("Z: 0.00")
-
-        # 居中显示坐标。
-        self.xx_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.yy_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.zz_label.setAlignment(QtCore.Qt.AlignCenter)
-
+        for lbl in (self.xx_label, self.yy_label, self.zz_label):
+            lbl.setObjectName("pointTag")
+        coord_display_layout2.addWidget(self.actual_point_label2)
         coord_display_layout2.addWidget(self.xx_label)
         coord_display_layout2.addWidget(self.yy_label)
         coord_display_layout2.addWidget(self.zz_label)
+        coord_display_layout2.addStretch(1)
+        coords_col.addLayout(coord_display_layout2)
 
-        # 显示虚拟点坐标。
-        tab1_layout.addLayout(coord_display_layout2)
-        # 终点选择。
-        self.endpoint_button = QPushButton("选择导航终点")
+        reg_foot.addLayout(coords_col, 1)
+        self.comput_button = QPushButton(tr("run_reg"))
+        self.comput_button.setObjectName("primaryButton")
+        self.comput_button.setMinimumWidth(132)
+        self.comput_button.clicked.connect(self.Kabsch_computer)
+        reg_foot.addWidget(self.comput_button, 0, Qt.AlignVCenter)
+        reg_layout.addLayout(reg_foot)
+        tab1_layout.addWidget(reg_card)
+
+        # Step 3: 目标终点与支气管中心线规划动作卡
+        plan_card = QtWidgets.QFrame()
+        plan_card.setObjectName("toolbarCard")
+        plan_row = QHBoxLayout(plan_card)
+        plan_row.setContentsMargins(14, 12, 14, 12)
+        plan_row.setSpacing(10)
+        plan_txt = QVBoxLayout()
+        plan_txt.setSpacing(2)
+        self.plan_title_lbl = QLabel(tr("plan_title"))
+        self.plan_title_lbl.setObjectName("sectionTitle")
+        self.plan_desc_lbl = QLabel(tr("plan_desc"))
+        self.plan_desc_lbl.setObjectName("parameterHint")
+        self.plan_desc_lbl.setWordWrap(True)
+        plan_txt.addWidget(self.plan_title_lbl)
+        plan_txt.addWidget(self.plan_desc_lbl)
+        plan_row.addLayout(plan_txt, 1)
+        self.endpoint_button = QPushButton(tr("select_endpoint"))
         self.endpoint_button.clicked.connect(self.select_endpoint_mode)
-        tab1_layout.addWidget(self.endpoint_button)
-        # 路径规划。
-        self.pathplan_button = QPushButton("路径规划")
+        plan_row.addWidget(self.endpoint_button)
+        self.pathplan_button = QPushButton(tr("run_pathplan"))
+        self.pathplan_button.setObjectName("primaryButton")
         self.pathplan_button.clicked.connect(self.route_plan)
-        tab1_layout.addWidget(self.pathplan_button)
+        plan_row.addWidget(self.pathplan_button)
+        tab1_layout.addWidget(plan_card)
+        tab1_layout.addStretch(1)
+        self._calib_cards = (ndi_card, reg_card, plan_card)
+        self._calib_wells = (model_well, em_well)
+        self._calib_grids = (coord_grid, coord_grid2)
 
-        # Tab 2: 控制。
+        # ── Tab 2: 控制（完全对齐 v2：单行光学工具带 + 浮标双镜 + 电机仪 + 摘要抽屉） ──
         tab2 = QtWidgets.QWidget()
         tab2.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.control_scroll = QtWidgets.QScrollArea()
         self.control_scroll.setWidgetResizable(True)
         self.control_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.control_scroll.setWidget(tab2)
-        tab_widget.addTab(self.control_scroll, "控制")
+        tab_widget.addTab(self.control_scroll, tr("tab_control"))
         tab2_layout = QtWidgets.QVBoxLayout(tab2)
-        tab2_layout.setContentsMargins(10, 10, 10, 10)
+        tab2_layout.setContentsMargins(10, 10, 12, 12)
+        tab2_layout.setSpacing(9)
 
-        # 相机选择与分割调试工具栏。
-        cam_select_layout = QHBoxLayout()
-        cam_select_layout.addWidget(QLabel("选择相机:"))
+        # 2.1 光学采集控制带
+        camera_card = QtWidgets.QFrame()
+        camera_card.setObjectName("toolbarCard")
+        camera_layout = QHBoxLayout(camera_card)
+        camera_layout.setContentsMargins(12, 8, 12, 8)
+        camera_layout.setSpacing(8)
+        self.img_source_lbl = QLabel(tr("img_source"))
+        self.img_source_lbl.setObjectName("fieldLabel")
+        camera_layout.addWidget(self.img_source_lbl)
 
         self.camera_combo = QComboBox()
         self.cameras = QCameraInfo.availableCameras()
         for cam in self.cameras:
             self.camera_combo.addItem(cam.description())
         self.camera_combo.currentIndexChanged.connect(self.on_camera_changed)
-        cam_select_layout.addWidget(self.camera_combo)
-        self.seg_button = QPushButton("开始分割")
+        self.camera_combo.setMinimumWidth(0)
+        self.camera_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        camera_layout.addWidget(self.camera_combo, 1)
+
+        self.seg_button = QPushButton("● " + tr("seg_start"))
         self.seg_button.setCheckable(True)
         self.seg_button.clicked.connect(self.toggle_segmentation)
-        cam_select_layout.addWidget(self.seg_button)
-        from PyQt5.QtWidgets import QCheckBox
-        self.debug_cb = QCheckBox("显示 Mask 调试")
-        self.debug_cb.setChecked(False)
-        self.debug_cb.toggled.connect(self.on_debug_toggled)
-        cam_select_layout.addWidget(self.debug_cb)
+        camera_layout.addWidget(self.seg_button)
 
-        self.show_all_centroids_cb = QCheckBox("显示所有红点")
-        self.show_all_centroids_cb.setChecked(False)
-        cam_select_layout.addWidget(self.show_all_centroids_cb)
-
-        self.virtual_debug_cb = QCheckBox("显示虚拟 Mask")
-        self.virtual_debug_cb.setChecked(False)
-        self.virtual_debug_cb.toggled.connect(self.on_virtual_debug_toggled)
-        cam_select_layout.addWidget(self.virtual_debug_cb)
-
-        self.record_data_cb = QtWidgets.QCheckBox("记录数据")
+        self.record_data_cb = QPushButton("○ " + tr("record_data"))
+        self.record_data_cb.setObjectName("recChipButton")
+        self.record_data_cb.setCheckable(True)
         self.record_data_cb.setChecked(False)
         self.record_data_cb.toggled.connect(self.toggle_recording)
-        cam_select_layout.addWidget(self.record_data_cb)
+        camera_layout.addWidget(self.record_data_cb)
+        tab2_layout.addWidget(camera_card)
 
-        cam_select_layout.addStretch()
-        tab2_layout.addLayout(cam_select_layout)
+        from PyQt5.QtWidgets import QCheckBox
+        self.debug_cb = QCheckBox(tr("cb_mask_debug"))
+        self.debug_cb.setChecked(False)
+        self.debug_cb.toggled.connect(self.on_debug_toggled)
+        self.show_all_centroids_cb = QCheckBox(tr("cb_all_centroids"))
+        self.show_all_centroids_cb.setChecked(False)
+        self.virtual_debug_cb = QCheckBox(tr("cb_virtual_mask"))
+        self.virtual_debug_cb.setChecked(False)
+        self.virtual_debug_cb.toggled.connect(self.on_virtual_debug_toggled)
 
-        env_card = QtWidgets.QFrame()
-        env_card.setObjectName("toolbarCard")
-        env_card_layout = QHBoxLayout(env_card)
-        env_card_layout.setContentsMargins(16, 14, 16, 14)
-        env_card_layout.setSpacing(14)
-
-        env_title_box = QVBoxLayout()
-        env_title = QLabel("运行环境")
-        env_title.setObjectName("sectionTitle")
-        env_subtitle = QLabel("选择真实环境或 MuJoCo 仿真数据源。")
-        env_subtitle.setObjectName("heroSubtitle")
-        env_subtitle.setWordWrap(True)
-        env_title_box.addWidget(env_title)
-        env_title_box.addWidget(env_subtitle)
-        env_card_layout.addLayout(env_title_box, 2)
-
-        sim_select_layout = QHBoxLayout()
-        sim_select_layout.addWidget(QLabel("仿真模型:"))
-        self.sim_model_combo = QComboBox()
+        # Keep the existing startup/session interface; its redundant panel stays hidden.
+        self._simulation_controls = QtWidgets.QWidget(tab2)
+        self._simulation_controls.hide()
+        self.sim_model_combo = QComboBox(self._simulation_controls)
         self._populate_mujoco_models()
-        sim_select_layout.addWidget(self.sim_model_combo, 1)
-
-        self.sim_toggle_btn = QPushButton("启用 MuJoCo 仿真")
+        self.sim_toggle_btn = QPushButton(self._simulation_controls)
         self.sim_toggle_btn.setCheckable(True)
         self.sim_toggle_btn.toggled.connect(self.toggle_mujoco_simulation)
-        sim_select_layout.addWidget(self.sim_toggle_btn)
-
-        self.sim_status_label = QLabel("当前数据源: 真实环境")
-        self.sim_status_label.setObjectName("statusPill")
-        sim_select_layout.addWidget(self.sim_status_label)
-        env_card_layout.addLayout(sim_select_layout, 3)
-        tab2_layout.addWidget(env_card)
+        self.sim_status_label = QLabel(self._simulation_controls)
 
         self.debug_window = None
         self.virt_debug_window = None
         self.enable_virtual_seg = False
-        # 说明已清理。
-        top_layout = QtWidgets.QHBoxLayout()
-        virtual_view_container = QtWidgets.QWidget()
-        virtual_view_layout = QtWidgets.QVBoxLayout(virtual_view_container)
-        virtual_view_layout.setContentsMargins(0, 0, 0, 0)
-        virtual_view_layout.setSpacing(2)
 
-        # 说明已清理。
-        self.virtual_square = SquareInteractorContainer(virtual_view_container)
+        # 2.2 双视角光学取景器（严格 1:1，悬浮暗色光学角标，无散落文字标题）
+        self.camera_pair = CameraPairContainer()
+        self.camera_pair.setObjectName("cameraPair")
+        top_layout = QtWidgets.QHBoxLayout(self.camera_pair)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(10)
 
-        # 说明已清理。
+        self.virtual_square = SquareInteractorContainer(self.camera_pair)
+        self.virtual_square.setMinimumHeight(210)
         self.virtual_view = self.virtual_square.interactor
 
-        # 说明已清理。
         from mujoco_desktop_system.rendering_v2.vtk_mucosa import add_endoscope_lung
         add_endoscope_lung(self.virtual_view, self.mesh)
         self.virt_green_points = vtk.vtkPoints()
         self.virt_green_cells = vtk.vtkCellArray()
-        # 说明已清理。
         self.virt_green_poly = vtk.vtkPolyData()
         self.virt_green_poly.SetPoints(self.virt_green_points)
         self.virt_green_poly.SetVerts(self.virt_green_cells)
-        # 说明已清理。
         mapper = vtk.vtkPolyDataMapper2D()
         mapper.SetInputData(self.virt_green_poly)
 
-        # 说明已清理。
         self.virt_green_actor = vtk.vtkActor2D()
         self.virt_green_actor.SetMapper(mapper)
-
-        # 说明已清理。
-        self.virt_green_actor.GetProperty().SetColor(0, 1, 0)  # R=0, G=1, B=0
+        self.virt_green_actor.GetProperty().SetColor(0, 1, 0)
         self.virt_green_actor.GetProperty().SetPointSize(10)
-
-        # 说明已清理。
-        # 说明已清理。
         self.virtual_view.renderer.AddActor2D(self.virt_green_actor)
-        # 1. 鏁版嵁缁撴瀯
+
         self.virt_box_points = vtk.vtkPoints()
         self.virt_box_cells = vtk.vtkCellArray()
         self.virt_box_poly = vtk.vtkPolyData()
         self.virt_box_poly.SetPoints(self.virt_box_points)
         self.virt_box_poly.SetLines(self.virt_box_cells)
-
-        # 说明已清理。
         box_mapper = vtk.vtkPolyDataMapper2D()
         box_mapper.SetInputData(self.virt_box_poly)
 
-        # 3. Actor
         self.virt_box_actor = vtk.vtkActor2D()
         self.virt_box_actor.SetMapper(box_mapper)
-
-        # 说明已清理。
         self.virt_box_actor.GetProperty().SetColor(1, 0, 0)
         self.virt_box_actor.GetProperty().SetLineWidth(3)
-
-        # 加入渲染器。
         self.virtual_view.renderer.AddActor2D(self.virt_box_actor)
+
         self.debug_guide_points = vtk.vtkPoints()
         self.debug_guide_cells = vtk.vtkCellArray()
         self.debug_guide_poly = vtk.vtkPolyData()
         self.debug_guide_poly.SetPoints(self.debug_guide_points)
         self.debug_guide_poly.SetVerts(self.debug_guide_cells)
-
         mapper_blue = vtk.vtkPolyDataMapper2D()
         mapper_blue.SetInputData(self.debug_guide_poly)
-
         self.debug_guide_actor = vtk.vtkActor2D()
         self.debug_guide_actor.SetMapper(mapper_blue)
-        self.debug_guide_actor.GetProperty().SetColor(0, 0, 1)  # 钃濊壊
+        self.debug_guide_actor.GetProperty().SetColor(0, 0, 1)
         self.debug_guide_actor.GetProperty().SetPointSize(15)
-
         self.virtual_view.renderer.AddActor2D(self.debug_guide_actor)
 
         self.sync_virtual_camera_with_intrinsics()
+        self.virt_scope_badge = ScopeBadgeOverlay(
+            self.virtual_square, "virt_view", dot_color="#34D399",
+            resolution_text="480×480", show_lumen_bar=True,
+        )
+        self.virt_scope_badge.set_hud_visible(bool(self._ui_prefs.data.get("show_scope_hud", True)))
 
-        virtual_label = QtWidgets.QLabel("虚拟视角")
-        virtual_label.setAlignment(Qt.AlignCenter)
-
-        # 说明已清理。
-        virtual_view_layout.addWidget(self.virtual_square)
-        virtual_view_layout.addWidget(virtual_label)
-
-        # 说明已清理。
-        actual_view_container = QtWidgets.QWidget()
-        actual_view_layout = QtWidgets.QVBoxLayout(actual_view_container)
-        actual_view_layout.setContentsMargins(0, 0, 0, 0)
-        actual_view_layout.setSpacing(2)
-
-        # 说明已清理。
-        self.actual_square_container = CameraLabelContainer()
-
-        # 说明已清理。
-        # 说明已清理。
+        self.actual_square_container = CameraLabelContainer(self.camera_pair)
+        self.actual_square_container.setMinimumHeight(210)
         self.actual_view = self.actual_square_container.label
-
-        # 鎶婂鍣ㄥ姞鍏ュ竷灞€
-        actual_view_layout.addWidget(self.actual_square_container)
-        # 说明已清理。
         self.centroid_overlay = CentroidOverlay(self.actual_view)
         self.centroid_overlay.raise_()
         self.nav_overlay = NavigationOverlay(self.actual_view)
         self.nav_overlay.raise_()
-        actual_label = QtWidgets.QLabel("实际视角")
-        actual_label.setAlignment(Qt.AlignCenter)
-        actual_view_layout.addWidget(actual_label)
+        self.actual_scope_badge = ScopeBadgeOverlay(
+            self.actual_square_container, "real_view", dot_color="#64748B",
+            resolution_text="480×480" if self.initial_environment == "simulation" else "—×—",
+        )
 
-        top_layout.addWidget(virtual_view_container)
-        top_layout.addWidget(actual_view_container)
-        top_layout.setStretchFactor(virtual_view_container, 1)
-        top_layout.setStretchFactor(actual_view_container, 1)
+        top_layout.addWidget(self.virtual_square, 1)
+        top_layout.addWidget(self.actual_square_container, 1)
 
-        tab2_layout.addLayout(top_layout, 3)
+        tab2_layout.addWidget(self.camera_pair)
+        build_motor_command_plot(self, tab2_layout)
 
-        control_card = QtWidgets.QFrame()
-        control_card.setObjectName("toolbarCard")
-        control_layout = QHBoxLayout(control_card)
-        control_layout.setContentsMargins(16, 10, 16, 10)
-        control_layout.setSpacing(12)
-        control_layout.addWidget(QLabel("仿真控制模式"))
+        # 2.4 可折叠控制与仿真参数抽屉（带右侧实时刚度/阻尼摘要 + 双栏内部排版）
+        self.control_settings_card = QtWidgets.QFrame(tab2)
+        self.control_settings_card.setObjectName("glassCard")
+        self.control_settings_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        drawer_v = QVBoxLayout(self.control_settings_card)
+        drawer_v.setContentsMargins(0, 0, 0, 0)
+        drawer_v.setSpacing(0)
+
+        drawer_hdr = QtWidgets.QFrame(self.control_settings_card)
+        drawer_hdr.setObjectName("recessedWell")
+        drawer_hdr.setStyleSheet("QFrame#recessedWell { border: none; border-radius: 8px; }")
+        hdr_l = QHBoxLayout(drawer_hdr)
+        hdr_l.setContentsMargins(8, 4, 12, 4)
+        hdr_l.setSpacing(8)
+        self.control_settings_toggle = QtWidgets.QToolButton(drawer_hdr)
+        self.control_settings_toggle.setObjectName("controlSettingsToggle")
+        self.control_settings_toggle.setText(tr("ctrl_params_toggle"))
+        self.control_settings_toggle.adjustSize()
+        self.control_settings_toggle.setCheckable(True)
+        self.control_settings_toggle.setChecked(False)
+        self.control_settings_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.control_settings_toggle.setArrowType(Qt.RightArrow)
+        self.control_settings_toggle.setStyleSheet(
+            "QToolButton#controlSettingsToggle { border: none; background: transparent; padding: 4px 6px; }"
+        )
+        hdr_l.addWidget(self.control_settings_toggle)
+
+        self.ctrl_params_sub_lbl = QLabel(tr("ctrl_params_sub"), drawer_hdr)
+        self.ctrl_params_sub_lbl.setObjectName("parameterHint")
+        hdr_l.addWidget(self.ctrl_params_sub_lbl)
+        hdr_l.addStretch(1)
+
+        self.ctrl_params_summary = QLabel("刚度 1.00× · 阻尼 1.00×", drawer_hdr)
+        self.ctrl_params_summary.setObjectName("pointTag")
+        hdr_l.addWidget(self.ctrl_params_summary)
+        drawer_v.addWidget(drawer_hdr)
+
+        self.control_settings_body = QtWidgets.QWidget(self.control_settings_card)
+        self.control_settings_body.setObjectName("controlSettingsBody")
+        self.control_settings_body.hide()
+        body_v = QVBoxLayout(self.control_settings_body)
+        body_v.setContentsMargins(12, 10, 12, 12)
+        body_v.setSpacing(8)
+
+        # 左半栏：手动控制输入方式 + 图像辅助叠加
+        left_opts = QtWidgets.QWidget()
+        left_v = QVBoxLayout(left_opts)
+        left_v.setContentsMargins(0, 0, 0, 0)
+        left_v.setSpacing(10)
+
+        mode_box = QtWidgets.QFrame()
+        mode_box.setObjectName("recessedWell")
+        mode_grid = QtWidgets.QGridLayout(mode_box)
+        mode_grid.setContentsMargins(10, 9, 10, 9)
+        mode_grid.setSpacing(8)
+        self.ctrl_mode_lbl = QLabel(tr("ctrl_mode"))
+        self.ctrl_mode_lbl.setObjectName("fieldLabel")
+        mode_grid.addWidget(self.ctrl_mode_lbl, 0, 0, 1, 2)
 
         self.sim_control_combo = QComboBox()
-        self.sim_control_combo.addItem("双罗盘 UI 控制", "ui")
-        self.sim_control_combo.addItem("手柄控制", "gamepad")
+        self.sim_control_combo.addItem(tr("ctrl_mode_ui"), "ui")
+        self.sim_control_combo.addItem(tr("ctrl_mode_pad"), "gamepad")
         self.sim_control_combo.currentIndexChanged.connect(self.on_sim_control_mode_changed)
         self.sim_control_combo.setEnabled(False)
-        control_layout.addWidget(self.sim_control_combo)
+        mode_grid.addWidget(self.sim_control_combo, 1, 0)
+        mode_grid.setColumnStretch(0, 1)
 
-        self.gamepad_connect_btn = QPushButton("检测并连接手柄")
+        self.gamepad_connect_btn = QPushButton(tr("gamepad_connect"))
         self.gamepad_connect_btn.clicked.connect(self.connect_sim_gamepad)
         self.gamepad_connect_btn.setEnabled(False)
         self.gamepad_connect_btn.setVisible(False)
-        control_layout.addWidget(self.gamepad_connect_btn)
+        mode_grid.addWidget(self.gamepad_connect_btn, 1, 1)
 
         self.sim_control_status = QLabel("启动 MuJoCo 后可选择控制方式")
-        self.sim_control_status.setObjectName("statusPill")
-        control_layout.addWidget(self.sim_control_status, 1)
-        tab2_layout.addWidget(control_card)
+        self.sim_control_status.setObjectName("quietStatus")
+        self.sim_control_status.setWordWrap(True)
+        mode_grid.addWidget(self.sim_control_status, 2, 0, 1, 2)
+        left_v.addWidget(mode_box)
 
-        self.passive_joint_group = QtWidgets.QGroupBox("被动段柔顺性（仅 MuJoCo）")
-        passive_layout = QHBoxLayout(self.passive_joint_group)
-        passive_layout.setContentsMargins(14, 8, 14, 8)
-        passive_layout.setSpacing(10)
+        self.image_options_group = QtWidgets.QGroupBox(tr("img_aux_group"))
+        img_opt_layout = QHBoxLayout(self.image_options_group)
+        img_opt_layout.setContentsMargins(10, 6, 10, 8)
+        img_opt_layout.setSpacing(10)
+        img_opt_layout.addWidget(self.debug_cb)
+        img_opt_layout.addWidget(self.show_all_centroids_cb)
+        img_opt_layout.addWidget(self.virtual_debug_cb)
+        img_opt_layout.addStretch(1)
+        left_v.addWidget(self.image_options_group)
+        left_v.addStretch(1)
 
-        passive_layout.addWidget(QLabel("刚度倍率（小 = 易弯）"))
+        # 右半栏：被动段柔顺性
+        self.passive_joint_group = QtWidgets.QGroupBox(tr("passive_group"))
+        passive_layout = QtWidgets.QGridLayout(self.passive_joint_group)
+        passive_layout.setContentsMargins(10, 8, 10, 10)
+        passive_layout.setHorizontalSpacing(10)
+        passive_layout.setVerticalSpacing(7)
+        self.stiffness_label = QLabel(tr("stiffness"))
+        self.stiffness_label.setObjectName("fieldLabel")
+        passive_layout.addWidget(self.stiffness_label, 0, 0)
         self.passive_stiffness_slider = QtWidgets.QSlider(Qt.Horizontal)
         self.passive_stiffness_slider.setRange(1, 500)
         self.passive_stiffness_slider.setValue(100)
         self.passive_stiffness_slider.setSingleStep(5)
         self.passive_stiffness_slider.setPageStep(25)
-        self.passive_stiffness_slider.setMinimumWidth(180)
-        self.passive_stiffness_slider.setToolTip(
-            "缩放 29 个 cable_stiffJ_* 球关节的等效弯曲刚度。"
-        )
-        passive_layout.addWidget(self.passive_stiffness_slider)
-
-        self.passive_stiffness_value = QLabel("1.00×  (500 N·m/rad)")
-        self.passive_stiffness_value.setMinimumWidth(165)
-        passive_layout.addWidget(self.passive_stiffness_value)
-
-        passive_layout.addWidget(QLabel("阻尼倍率"))
-        self.passive_damping_spin = QtWidgets.QDoubleSpinBox()
-        self.passive_damping_spin.setRange(0.10, 5.00)
+        self.passive_stiffness_slider.setMinimumWidth(90)
+        self.passive_stiffness_slider.setAccessibleName("被动段刚度倍率")
+        self.passive_stiffness_slider.setToolTip("调小更易弯曲；默认值 1.00 倍。")
+        passive_layout.addWidget(self.passive_stiffness_slider, 0, 1)
+        from navigation_workspace_ui import CommitSpinBox
+        self.passive_stiffness_spin = CommitSpinBox()
+        self.passive_stiffness_spin.setRange(.01, 5.00)
+        self.passive_stiffness_spin.setDecimals(2)
+        self.passive_stiffness_spin.setSingleStep(.05)
+        self.passive_stiffness_spin.setValue(1.00)
+        self.passive_stiffness_spin.setSuffix(" ×")
+        self.passive_stiffness_spin.setKeyboardTracking(False)
+        self.passive_stiffness_spin.setAccessibleName("被动段刚度倍率精确输入")
+        self.stiffness_label.setBuddy(self.passive_stiffness_spin)
+        passive_layout.addWidget(self.passive_stiffness_spin, 0, 2)
+        self.stiffness_hint_lbl = QLabel(tr("stiffness_hint"))
+        self.stiffness_hint_lbl.setObjectName("parameterHint")
+        passive_layout.addWidget(self.stiffness_hint_lbl, 1, 0)
+        self.passive_stiffness_value = QLabel("等效刚度 500.0 N·m/rad")
+        self.passive_stiffness_value.setObjectName("parameterHint")
+        self.passive_stiffness_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        passive_layout.addWidget(self.passive_stiffness_value, 1, 1, 1, 2)
+        self.damping_label = QLabel(tr("damping"))
+        self.damping_label.setObjectName("fieldLabel")
+        passive_layout.addWidget(self.damping_label, 2, 0)
+        self.damping_hint_lbl = QLabel(tr("damping_hint"))
+        self.damping_hint_lbl.setObjectName("parameterHint")
+        passive_layout.addWidget(self.damping_hint_lbl, 2, 1)
+        self.passive_damping_spin = CommitSpinBox()
+        self.passive_damping_spin.setRange(.10, 5.00)
         self.passive_damping_spin.setDecimals(2)
-        self.passive_damping_spin.setSingleStep(0.10)
+        self.passive_damping_spin.setSingleStep(.10)
         self.passive_damping_spin.setValue(1.00)
         self.passive_damping_spin.setSuffix(" ×")
-        self.passive_damping_spin.setToolTip(
-            "调小响应更灵活但更易振荡；调大可抑制被动段摆动。"
-        )
-        passive_layout.addWidget(self.passive_damping_spin)
-
-        self.passive_joint_reset_btn = QPushButton("恢复默认")
-        passive_layout.addWidget(self.passive_joint_reset_btn)
+        self.passive_damping_spin.setKeyboardTracking(False)
+        self.passive_damping_spin.setAccessibleName("被动段阻尼倍率")
+        self.passive_damping_spin.setToolTip("调小响应更灵活但更易振荡；默认值 1.00 倍。")
+        self.damping_label.setBuddy(self.passive_damping_spin)
+        passive_layout.addWidget(self.passive_damping_spin, 2, 2)
         self.passive_joint_status = QLabel("启动 MuJoCo 后生效")
-        self.passive_joint_status.setObjectName("statusPill")
-        passive_layout.addWidget(self.passive_joint_status, 1)
+        self.passive_joint_status.setObjectName("quietStatus")
+        self.passive_joint_status.setWordWrap(True)
+        passive_layout.addWidget(self.passive_joint_status, 3, 0, 1, 2)
+        self.passive_joint_reset_btn = QPushButton(tr("restore_defaults"))
+        self.passive_joint_reset_btn.setObjectName("chipButton")
+        passive_layout.addWidget(self.passive_joint_reset_btn, 3, 2)
+        passive_layout.setColumnStretch(1, 1)
         self.passive_joint_group.setEnabled(False)
 
-        self.passive_stiffness_slider.valueChanged.connect(
-            self.on_passive_joint_parameters_changed
-        )
-        self.passive_damping_spin.valueChanged.connect(
-            self.on_passive_joint_parameters_changed
-        )
-        self.passive_joint_reset_btn.clicked.connect(
-            self.reset_passive_joint_parameters
-        )
-        tab2_layout.addWidget(self.passive_joint_group)
+        def show_stiffness_value(raw):
+            blocker = QtCore.QSignalBlocker(self.passive_stiffness_spin)
+            self.passive_stiffness_spin.setValue(raw / 100.0)
+        self.passive_stiffness_slider.valueChanged.connect(show_stiffness_value)
+        self.passive_stiffness_spin.valueChanged.connect(
+            lambda value: self.passive_stiffness_slider.setValue(round(value * 100)))
+        self.passive_stiffness_slider.valueChanged.connect(self.on_passive_joint_parameters_changed)
+        self.passive_damping_spin.valueChanged.connect(self.on_passive_joint_parameters_changed)
+        self.passive_joint_reset_btn.clicked.connect(self.reset_passive_joint_parameters)
 
-        build_motor_command_plot(self, tab2_layout)
+        body_v.addWidget(ResponsiveGrid([left_opts, self.passive_joint_group], 290, 2))
+        drawer_v.addWidget(self.control_settings_body)
+
+        def _toggle_ctrl_drawer(opened: bool):
+            self.control_settings_body.setVisible(opened)
+            self.control_settings_toggle.setArrowType(Qt.DownArrow if opened else Qt.RightArrow)
+
+        self.control_settings_toggle.toggled.connect(_toggle_ctrl_drawer)
+        tab2_layout.addWidget(self.control_settings_card)
+        tab2_layout.addStretch(1)
 
         self._setup_automation_tab(tab_widget)
         self._setup_real_sync_tab(tab_widget)
 
-        # =======================================================
-        # 说明已清理。
         splitter.addWidget(tab_widget)
         splitter.setChildrenCollapsible(False)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 6)
-        splitter.setSizes([560, 840])
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 7)
+        splitter.setSizes([660, 940])
+        splitter.setHandleWidth(4)
+        self.workspace_splitter = splitter
         self.setCentralWidget(splitter)
+
+        # 3. 底部统一安全与同步状态栏 (40px)
+        status_left = QtWidgets.QWidget()
+        sl_row = QHBoxLayout(status_left)
+        sl_row.setContentsMargins(6, 0, 4, 0)
+        sl_row.setSpacing(7)
+        self._status_dot = QLabel("●")
+        self._status_dot.setStyleSheet("color: #059669; font-size: 10px;")
+        self.workbench_status_msg = QLabel(tr("status_ready"))
+        self.workbench_status_msg.setObjectName("quietStatus")
+        sl_row.addWidget(self._status_dot)
+        sl_row.addWidget(self.workbench_status_msg, 1)
+        self.statusBar().addWidget(status_left, 1)
+
+        # 连接偏好信号（支持语言/主题/视口配置与窗口尺寸自适应缩放）
+        self._settings_dialog = None
+        self._current_ui_scale = 1.0
+        self._resize_scale_timer = QTimer(self)
+        self._resize_scale_timer.setSingleShot(True)
+        self._resize_scale_timer.setInterval(40)
+        self._resize_scale_timer.timeout.connect(self._apply_responsive_scale)
+        self._ui_prefs.theme_changed.connect(self._apply_ui_theme)
+        self._ui_prefs.language_changed.connect(self._apply_ui_language)
+        self._ui_prefs.changed.connect(self._apply_ui_preferences)
+        self._chrome_timer = QTimer(self)
+        self._chrome_timer.setInterval(250)
+        self._chrome_timer.timeout.connect(self._refresh_workbench_chrome)
+        self._chrome_timer.start()
+        self._refresh_workbench_chrome()
+
         if self.initial_environment == "simulation":
-            self.actual_view.setText("MuJoCo 仿真模式\n真实相机数据流已停用")
+            if hasattr(self.actual_view, "set_standby_copy"):
+                self.actual_view.set_standby_copy(tr("sim_standby_title"), tr("sim_standby_sub"))
+            else:
+                self.actual_view.setText(tr("sim_cam_off"))
         elif len(self.cameras) > 0:
             self.on_camera_changed(0)
+
+    def open_settings_dialog(self):
+        from workbench_components import SettingsDialog
+        if self._settings_dialog is None:
+            self._settings_dialog = SettingsDialog(self)
+        self._settings_dialog.show()
+        self._settings_dialog.raise_()
+        self._settings_dialog.activateWindow()
+
+    def _on_topbar_breathing_toggled(self, checked: bool):
+        if hasattr(self, "breathing_toggle") and self.breathing_toggle.isEnabled():
+            self.breathing_toggle.setChecked(checked)
+
+    def _on_viewport_layer_toggled(self, layer: str, visible: bool):
+        try:
+            if layer == "lung" and getattr(self, "lung_overview_actor", None) is not None:
+                self.lung_overview_actor.SetVisibility(bool(visible))
+            elif layer == "path" and getattr(self, "path_actor", None) is not None:
+                self.path_actor.SetVisibility(bool(visible))
+            elif layer == "marks":
+                for actor in getattr(self, "picked_point_actors", []) or []:
+                    actor.SetVisibility(bool(visible))
+                if getattr(self, "endpoint_actor", None) is not None:
+                    self.endpoint_actor.SetVisibility(bool(visible))
+            self.plotter.render()
+        except Exception:
+            pass
+
+    def _reset_anatomy_camera(self):
+        try:
+            self.plotter.reset_camera()
+            self.plotter.render()
+        except Exception:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not getattr(self, "_is_closing", False) and hasattr(self, "_resize_scale_timer"):
+            self._resize_scale_timer.start()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (
+            event.type() == QtCore.QEvent.WindowStateChange
+            and not getattr(self, "_is_closing", False)
+            and hasattr(self, "_resize_scale_timer")
+        ):
+            self._resize_scale_timer.start()
+
+    def _apply_responsive_scale(self, *, force: bool = False):
+        if getattr(self, "_is_closing", False):
+            return
+        from workbench_style import apply_workbench_style, compute_ui_scale
+        from motor_command_plot import refresh_motor_command_plot_style
+        from navigation_workspace_ui import ResponsiveGrid
+
+        new_scale = compute_ui_scale(self.width(), self.height())
+        scale_changed = force or abs(new_scale - getattr(self, "_current_ui_scale", 1.0)) >= 0.03
+        if scale_changed:
+            self._current_ui_scale = new_scale
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                apply_workbench_style(
+                    app,
+                    theme=self._ui_prefs.theme,
+                    font_scale=self._ui_prefs.font_scale,
+                    ui_scale=new_scale,
+                )
+            if hasattr(self, "instrument_top_bar"):
+                self.instrument_top_bar.apply_scale(new_scale)
+            if hasattr(self, "calibration_stepper"):
+                self.calibration_stepper.apply_scale(new_scale)
+            if hasattr(self, "_calibration_layout"):
+                m = max(10, int(round(12 * new_scale)))
+                self._calibration_layout.setContentsMargins(m, m, m + 2, m)
+                self._calibration_layout.setSpacing(max(9, int(round(12 * new_scale))))
+            if hasattr(self, "_calib_cards"):
+                ndi_c, reg_c, plan_c = self._calib_cards
+                ndi_c.layout().setContentsMargins(
+                    max(12, int(round(14 * new_scale))),
+                    max(8, int(round(11 * new_scale))),
+                    max(12, int(round(14 * new_scale))),
+                    max(8, int(round(11 * new_scale))),
+                )
+                reg_c.layout().setContentsMargins(
+                    max(13, int(round(16 * new_scale))),
+                    max(11, int(round(15 * new_scale))),
+                    max(13, int(round(16 * new_scale))),
+                    max(11, int(round(15 * new_scale))),
+                )
+                reg_c.layout().setSpacing(max(9, int(round(12 * new_scale))))
+                plan_c.layout().setContentsMargins(
+                    max(13, int(round(16 * new_scale))),
+                    max(11, int(round(15 * new_scale))),
+                    max(13, int(round(16 * new_scale))),
+                    max(11, int(round(15 * new_scale))),
+                )
+            if hasattr(self, "_calib_wells"):
+                for well in self._calib_wells:
+                    well.layout().setContentsMargins(
+                        max(10, int(round(12 * new_scale))),
+                        max(8, int(round(11 * new_scale))),
+                        max(10, int(round(12 * new_scale))),
+                        max(8, int(round(11 * new_scale))),
+                    )
+                    well.layout().setSpacing(max(6, int(round(8 * new_scale))))
+            if hasattr(self, "_calib_grids"):
+                for gr in self._calib_grids:
+                    gr.setVerticalSpacing(max(4, int(round(6 * new_scale))))
+                row_min_h = max(22, int(round(25 * new_scale)))
+                for row_lbls in getattr(self, "coord_labels", []) + getattr(self, "coord_labels2", []):
+                    for lbl in row_lbls:
+                        lbl.setMinimumHeight(row_min_h)
+            if hasattr(self, "_calibration_tab"):
+                for rg in self._calibration_tab.findChildren(ResponsiveGrid):
+                    rg.set_ui_scale(new_scale)
+            if hasattr(self, "control_settings_body"):
+                for rg in self.control_settings_body.findChildren(ResponsiveGrid):
+                    rg.set_ui_scale(new_scale)
+            if hasattr(self, "navigation_workspace") and hasattr(self.navigation_workspace, "apply_scale"):
+                self.navigation_workspace.apply_scale(new_scale)
+            if hasattr(self, "_apply_sync_scale"):
+                self._apply_sync_scale(new_scale)
+            if hasattr(self, "bend_calibration_panel") and hasattr(self.bend_calibration_panel, "apply_scale"):
+                self.bend_calibration_panel.apply_scale(new_scale)
+            if hasattr(self, "_status_dot"):
+                self._status_dot.setStyleSheet(
+                    f"color: #059669; font-size: {max(10, int(round(10 * new_scale)))}px;"
+                )
+        # Always refresh 2D viewport-dependent heights (motor chart & dual square scopes)
+        refresh_motor_command_plot_style(self, getattr(self, "_current_ui_scale", 1.0))
+        if hasattr(self, "camera_pair") and hasattr(self.camera_pair, "recompute_height"):
+            self.camera_pair.recompute_height()
+        if hasattr(self, "viewport_hud"):
+            self.viewport_hud.reposition()
+        if hasattr(self, "virt_scope_badge"):
+            self.virt_scope_badge.reposition()
+        if hasattr(self, "actual_scope_badge"):
+            self.actual_scope_badge.reposition()
+
+    def _apply_ui_theme(self, theme: str, font_scale: str):
+        QtCore.QTimer.singleShot(0, lambda t=theme, s=font_scale: self._apply_ui_theme_now(t, s))
+
+    def _apply_ui_theme_now(self, theme: str, font_scale: str):
+        if self._is_closing:
+            return
+        from workbench_style import apply_workbench_style, compute_ui_scale
+        from motor_command_plot import refresh_motor_command_plot_style
+        self._current_ui_scale = compute_ui_scale(self.width(), self.height())
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            apply_workbench_style(app, theme=theme, font_scale=font_scale, ui_scale=self._current_ui_scale)
+        if hasattr(self, "instrument_top_bar"):
+            self.instrument_top_bar.apply_theme(theme)
+            self.instrument_top_bar.apply_scale(self._current_ui_scale)
+        refresh_motor_command_plot_style(self, self._current_ui_scale)
+        if hasattr(self, "navigation_workspace") and hasattr(self.navigation_workspace, "apply_theme"):
+            self.navigation_workspace.apply_theme(theme)
+        if hasattr(self, "sync_workspace_root") and hasattr(self, "_apply_sync_theme"):
+            self._apply_sync_theme(theme)
+        if hasattr(self, "bend_calibration_panel") and hasattr(self.bend_calibration_panel, "apply_theme"):
+            self.bend_calibration_panel.apply_theme(theme)
+        if hasattr(self, "calibration_stepper"):
+            self.calibration_stepper.apply_language()
+        if hasattr(self, "viewport_hud") and hasattr(self.viewport_hud, "apply_theme"):
+            self.viewport_hud.apply_theme(theme)
+        if hasattr(self, "camera_pair") and hasattr(self.camera_pair, "recompute_height"):
+            self.camera_pair.recompute_height()
+
+    def _apply_ui_preferences(self, data: dict):
+        show_hud = bool(data.get("show_scope_hud", True))
+        if hasattr(self, "viewport_hud"):
+            self.viewport_hud.set_visible(show_hud)
+        if hasattr(self, "virt_scope_badge"):
+            self.virt_scope_badge.set_hud_visible(show_hud)
+        try:
+            if data.get("show_world_axes", True):
+                self.plotter.show_axes()
+            else:
+                self.plotter.hide_axes()
+            self.plotter.render()
+        except Exception:
+            pass
+        new_len = int(data.get("plot_history_len", 300))
+        if hasattr(self, "axis_histories") and new_len != getattr(self, "axis_history_len", 300):
+            self.axis_history_len = new_len
+            self.axis_histories = [deque(h, maxlen=new_len) for h in self.axis_histories]
+            self.axis_times = deque(self.axis_times, maxlen=new_len)
+
+    def _apply_ui_language(self, _lang: str):
+        from workbench_i18n import tr
+        from motor_command_plot import refresh_motor_command_plot_style
+        self.setWindowTitle(tr("app_title"))
+        for idx, key in enumerate(("tab_calibration", "tab_control", "tab_navigation", "tab_sync", "tab_bend")):
+            if idx < self.workspace_tabs.count():
+                self.workspace_tabs.setTabText(idx, tr(key))
+        if hasattr(self, "instrument_top_bar"):
+            self.instrument_top_bar.apply_language()
+        if hasattr(self, "viewport_hud"):
+            self.viewport_hud.apply_language()
+        if hasattr(self, "_refresh_airway_anatomy_hud"):
+            self._refresh_airway_anatomy_hud()
+        if hasattr(self, "virt_scope_badge"):
+            self.virt_scope_badge.apply_language()
+        if hasattr(self, "actual_scope_badge"):
+            self.actual_scope_badge.apply_language()
+        if hasattr(self, "calibration_stepper"):
+            self.calibration_stepper.apply_language()
+        if hasattr(self, "breathing_toggle"):
+            self.breathing_toggle.setText(tr("breath_enable"))
+        if hasattr(self, "breathing_settings_button"):
+            checked = self.breathing_settings_button.isChecked()
+            self.breathing_settings_button.setText(
+                ("▾ " + tr("collapse_params")) if checked else ("▸ " + tr("expand_params"))
+            )
+        if hasattr(self, "sim_reset_btn"):
+            self.sim_reset_btn.setText(tr("sim_reset"))
+        self.com_label.setText(tr("ndi_port"))
+        if getattr(self, "tracker_wrapper", None):
+            self.ndi_connect_button.setText(tr("ndi_disconnect"))
+        else:
+            self.ndi_connect_button.setText(tr("ndi_connect"))
+        self.reg_title_lbl.setText(tr("reg_title"))
+        self.reg_unit_lbl.setText(tr("reg_unit"))
+        self.model_pts_title_lbl.setText(tr("model_pts_title"))
+        self.select_points_button.setText(tr("select_model_pts"))
+        self.em_pts_title_lbl.setText(tr("em_pts_title"))
+        self.em_pts_hint_lbl.setText(tr("em_pts_hint"))
+        self.button1.setText(tr("rec_p1"))
+        self.button2.setText(tr("rec_p2"))
+        self.button3.setText(tr("rec_p3"))
+        self.actual_point_label.setText(tr("actual_pt"))
+        self.actual_point_label2.setText(tr("virtual_pt"))
+        self.comput_button.setText(tr("run_reg"))
+        self.plan_title_lbl.setText(tr("plan_title"))
+        self.plan_desc_lbl.setText(tr("plan_desc"))
+        self.endpoint_button.setText(tr("select_endpoint"))
+        self.pathplan_button.setText(tr("run_pathplan"))
+        self.img_source_lbl.setText(tr("img_source"))
+        self.seg_button.setText("● " + (tr("seg_stop") if self.seg_button.isChecked() else tr("seg_start")))
+        self.record_data_cb.setText(
+            ("● " + tr("record_active")) if self.record_data_cb.isChecked() else ("○ " + tr("record_data"))
+        )
+        if self.initial_environment == "simulation" and self.cap is None:
+            if hasattr(self.actual_view, "set_standby_copy"):
+                self.actual_view.set_standby_copy(tr("sim_standby_title"), tr("sim_standby_sub"))
+            else:
+                self.actual_view.setText(tr("sim_cam_off"))
+        self.ctrl_mode_lbl.setText(tr("ctrl_mode"))
+        self.sim_control_combo.setItemText(0, tr("ctrl_mode_ui"))
+        self.sim_control_combo.setItemText(1, tr("ctrl_mode_pad"))
+        self.gamepad_connect_btn.setText(tr("gamepad_connect"))
+        self.passive_joint_group.setTitle(tr("passive_group"))
+        self.stiffness_label.setText(tr("stiffness"))
+        self.stiffness_hint_lbl.setText(tr("stiffness_hint"))
+        self.damping_label.setText(tr("damping"))
+        self.damping_hint_lbl.setText(tr("damping_hint"))
+        self.passive_joint_reset_btn.setText(tr("restore_defaults"))
+        self.image_options_group.setTitle(tr("img_aux_group"))
+        self.debug_cb.setText(tr("cb_mask_debug"))
+        self.show_all_centroids_cb.setText(tr("cb_all_centroids"))
+        self.virtual_debug_cb.setText(tr("cb_virtual_mask"))
+        self.control_settings_toggle.setText(tr("ctrl_params_toggle"))
+        self.control_settings_toggle.adjustSize()
+        if hasattr(self, "ctrl_params_sub_lbl"):
+            self.ctrl_params_sub_lbl.setText(tr("ctrl_params_sub"))
+        if hasattr(self, "_refresh_passive_summary"):
+            self._refresh_passive_summary()
+        self.workbench_status_msg.setText(tr("status_ready"))
+        refresh_motor_command_plot_style(self)
+        if hasattr(self, "navigation_workspace") and hasattr(self.navigation_workspace, "apply_language"):
+            self.navigation_workspace.apply_language()
+        if hasattr(self, "_apply_sync_language"):
+            self._apply_sync_language()
+        if hasattr(self, "bend_calibration_panel") and hasattr(self.bend_calibration_panel, "apply_language"):
+            self.bend_calibration_panel.apply_language()
+
+    def _refresh_passive_summary(self):
+        if not hasattr(self, "ctrl_params_summary"):
+            return
+        stiff = self.passive_stiffness_slider.value() / 100.0
+        damp = self.passive_damping_spin.value()
+        if self._ui_prefs.language == "en":
+            self.ctrl_params_summary.setText(f"Stiff {stiff:.2f}× · Damp {damp:.2f}×")
+        else:
+            self.ctrl_params_summary.setText(f"刚度 {stiff:.2f}× · 阻尼 {damp:.2f}×")
+
+    def _refresh_workbench_chrome(self):
+        if self._is_closing:
+            return
+        sim = getattr(self, "mujoco_simulator", None)
+        sim_running = bool(getattr(self, "is_simulation_mode", False) and sim is not None)
+        blender_ok = bool(sim is not None and getattr(getattr(sim, "blender_session", None), "is_running", False))
+        ndi_ok = bool(getattr(self, "tracker_wrapper", None) is not None)
+        trio_ok = bool(
+            getattr(self, "is_mc_connected", False)
+            or (getattr(self, "real_sync_worker", None) is not None and self.real_sync_worker.is_alive())
+        )
+        if hasattr(self, "instrument_top_bar"):
+            self.instrument_top_bar.set_mode_state(self.initial_environment, sim_running)
+            self.instrument_top_bar.set_hardware_links(blender_ok, ndi_ok, trio_ok)
+            if hasattr(self, "breathing_toggle"):
+                self.instrument_top_bar.sync_breathing(
+                    self.breathing_toggle.isChecked(),
+                    self.breathing_toggle.isEnabled(),
+                )
+        if hasattr(self, "actual_scope_badge"):
+            self.actual_scope_badge.set_dot_active(bool(sim_running or self.cap is not None))
+            self.actual_scope_badge.decay_if_stale()
+        if hasattr(self, "virt_scope_badge"):
+            self.virt_scope_badge.decay_if_stale()
+        if hasattr(self, "sim_time_status"):
+            sim_t = 0.0
+            if sim is not None:
+                try:
+                    sim_t = float(getattr(getattr(sim, "data", None), "time", 0.0) or 0.0)
+                except Exception:
+                    sim_t = 0.0
+            mins = int(sim_t // 60)
+            secs = sim_t % 60.0
+            self.sim_time_status.setText(f"SIM {mins:02d}:{secs:04.1f}s")
+        if hasattr(self, "calibration_stepper"):
+            s1 = "done" if (ndi_ok or sim_running) else "active"
+            reg_done = bool(getattr(self, "calibration_ready", False) or len(getattr(self, "R", [])) > 0)
+            s2 = "done" if reg_done else ("active" if s1 == "done" else "pending")
+            path_done = len(getattr(self, "smoothpath", [])) > 0
+            s3 = "done" if path_done else ("active" if reg_done else "pending")
+            self.calibration_stepper.set_states(s1, s2, s3)
+        if hasattr(self, "reg_fre_badge"):
+            rmse = getattr(self, "calibration_rmse", None)
+            if rmse is not None and math.isfinite(float(rmse)):
+                ok = float(rmse) < float(getattr(self, "calibration_threshold_mm", 3.0))
+                self.reg_fre_badge.setText(f"FRE {float(rmse):.2f} mm")
+                self.reg_fre_badge.setProperty("state", "ok" if ok else "warn")
+            else:
+                self.reg_fre_badge.setText("FRE — mm")
+                self.reg_fre_badge.setProperty("state", "")
+            self.reg_fre_badge.style().unpolish(self.reg_fre_badge)
+            self.reg_fre_badge.style().polish(self.reg_fre_badge)
+        if hasattr(self, "viewport_hud"):
+            prox_deg, dist_deg, force_n = None, None, None
+            if sim is not None:
+                snap = getattr(sim, "worker_snapshot", None)
+                if isinstance(snap, dict):
+                    st = snap.get("state") or {}
+                    segs = st.get("panel_segments") or []
+                    if len(segs) >= 2:
+                        prox_deg = segs[0].get("real_angle")
+                        dist_deg = segs[1].get("real_angle")
+                    force_n = st.get("contact_force_norm")
+                elif getattr(sim, "physics_panel", None) is not None:
+                    segs = getattr(sim.physics_panel, "segments", [])
+                    if len(segs) >= 2:
+                        prox_deg = segs[0].get("real_angle")
+                        dist_deg = segs[1].get("real_angle")
+            self.viewport_hud.update_telemetry(prox_deg, dist_deg, force_n)
+            self._refresh_airway_anatomy_hud()
+
+    def _refresh_airway_anatomy_hud(self):
+        if not hasattr(self, "viewport_hud"):
+            return
+        tip_pos = getattr(self, "virtual_position", None)
+        has_pos = tip_pos is not None and len(tip_pos) == 3
+        if not has_pos and getattr(self, "is_simulation_mode", False) and self.mujoco_simulator is not None:
+            try:
+                R_mat, t_vec = self.mujoco_simulator.get_lung_auto_registration(refresh=False)
+                tip_w = self.mujoco_simulator._navigation_tip_matrix()[:3, 3]
+                tip_pos = np.asarray(R_mat, dtype=float).reshape(3, 3) @ tip_w + np.asarray(t_vec, dtype=float).reshape(3)
+                has_pos = True
+            except Exception:
+                has_pos = False
+        if has_pos and hasattr(self, "_anatomy_classifier"):
+            label = self._anatomy_classifier.classify(tip_pos, lang=self._ui_prefs.language)
+            self.viewport_hud.set_branch_text(text=label)
+        else:
+            self.viewport_hud.set_branch_text(key="vp_branch_default")
     def on_mc_connect(self):
         ip = self.mc_ip_edit.text().strip()
         try:
@@ -3621,6 +4203,11 @@ class MainWindow(
         """
         说明已清理。
         """
+        from workbench_i18n import tr
+        if hasattr(self, "record_data_cb"):
+            self.record_data_cb.setText(
+                ("● " + tr("record_active")) if checked else ("○ " + tr("record_data"))
+            )
         if checked:
             # 说明已清理。
             self.is_recording_trajectory = True
@@ -3841,7 +4428,7 @@ class MainWindow(
         target_display_uv = None
 
         if virtual_target_uv is not None:
-            # perform_robust_matching 杩斿洖: best_idx, status, target_point_uv
+            # perform_robust_matching 返回: best_idx, status, target_point_uv
             matched_idx, status, target_display_uv = self.perform_robust_matching(centroids, virtual_target_uv)
         else:
             status = "LOST"
@@ -3865,10 +4452,11 @@ class MainWindow(
             if mask_bgr.shape[:2] != (400, 400):
                 mask_bgr = cv2.resize(mask_bgr, (400, 400), interpolation=cv2.INTER_NEAREST)
             if self.real_video_writer is None and self.real_video_path:
-                self.real_video_writer, codec = open_compatible_avi_writer(
+                self.real_video_writer, codec = open_async_avi_writer(
                     self.real_video_path,
                     self.real_video_fps,
                     (400, 400),
+                    name="real-mask-avi",
                 )
                 print(f">>> [Record] RealMask codec: {codec}")
             self.real_video_writer.write(mask_bgr)
@@ -3879,6 +4467,13 @@ class MainWindow(
         # 说明已清理。
         if hasattr(self, "nav_overlay"):
             self.nav_overlay.update_status(target_display_uv, status)
+        if hasattr(self, "virt_scope_badge"):
+            if target_display_uv is not None:
+                cx, cy = float(target_display_uv[0]) * 480.0, float(target_display_uv[1]) * 480.0
+                offset_px = math.hypot(cx - 240.0, cy - 240.0)
+                self.virt_scope_badge.update_lumen(cx, cy, offset_px)
+            else:
+                self.virt_scope_badge.update_lumen(None, None)
 
         # 说明已清理。
         if self.debug_cb.isChecked() and self.debug_window and self.debug_window.isVisible():
@@ -3898,10 +4493,9 @@ class MainWindow(
         self.video_timer.stop()
         if hasattr(self, "cap") and self.cap is not None:
             self.cap.release()
+            self.cap = None
 
-        # 2. 灏濊瘯鎵撳紑鏂扮浉鏈?
-        # 说明已清理。
-        # 说明已清理。
+        # 打开物理相机
         self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
 
         if self.cap.isOpened():
@@ -3915,15 +4509,20 @@ class MainWindow(
     def add_example_mesh(self):
         bronch_mesh_path = self._resolve_bronch_mesh_path()
         self.mesh = pv.read(bronch_mesh_path)
+        self.plotter.set_background("#FFFFFF")
         from mujoco_desktop_system.rendering_v2.profiles import add_lung_overview
-        add_lung_overview(self.plotter, self.mesh)
-        self.plotter.add_axes()
+        self.lung_overview_actor = add_lung_overview(self.plotter, self.mesh)
+        try:
+            self.plotter.add_axes(color="#1E293B")
+        except TypeError:
+            self.plotter.add_axes()
         self.plotter.reset_camera()
 
 
     def toggle_connection(self):
         """Handle connect/disconnect button click"""
-        if self.ndi_connect_button.text() == "Connect":
+        from workbench_i18n import tr
+        if getattr(self, "tracker_wrapper", None) is None:
             selected_port = self.comComboBox.currentData()
             if selected_port:
                 try:
@@ -3932,19 +4531,21 @@ class MainWindow(
                     self.data_queue = self.tracker_wrapper.visualization_queue
 
                     if self.tracker_wrapper.initialize_tracker():
-                        self.ndi_connect_button.setText("断开 NDI")
+                        self.ndi_connect_button.setText(tr("ndi_disconnect"))
                         self.comComboBox.setEnabled(False)
                         self.tracker_wrapper.start_tracking_thread()
                     else:
+                        self.tracker_wrapper = None
                         QMessageBox.critical(self, "NDI 连接失败", "跟踪器初始化失败")
                 except Exception as e:
+                    self.tracker_wrapper = None
                     QMessageBox.critical(self, "NDI 连接失败", f"连接失败: {str(e)}")
         else:
             # 断开 NDI。
             if self.tracker_wrapper:
                 self.tracker_wrapper.stop_tracking()
                 self.tracker_wrapper = None
-            self.ndi_connect_button.setText("连接 NDI")
+            self.ndi_connect_button.setText(tr("ndi_connect"))
             self.comComboBox.setEnabled(True)
 
     def refresh_ports(self):
@@ -4012,9 +4613,9 @@ class MainWindow(
     def update_labels_with_points(self):
         """Show picked reference points in labels."""
         for i, point in enumerate(self.picked_points):
-            self.coord_labels[i][0].setText(f"P{i+1}_X: {point[0]:.3f}")
-            self.coord_labels[i][1].setText(f"P{i+1}_Y: {point[1]:.3f}")
-            self.coord_labels[i][2].setText(f"P{i+1}_Z: {point[2]:.3f}")
+            self.coord_labels[i][0].setText(f"{point[0]:.2f}")
+            self.coord_labels[i][1].setText(f"{point[1]:.2f}")
+            self.coord_labels[i][2].setText(f"{point[2]:.2f}")
 
     def record_points_1(self):
         self._record_ref_point(0)
@@ -4041,7 +4642,7 @@ class MainWindow(
         # 说明已清理。
         # 说明已清理。
         self.plotter.add_text("请在模型中右键点击选择导航终点...", position='upper_left', font_size=12,
-                              color='white', name='msg')
+                              color='#0F172A', name='msg')
 
         # 说明已清理。
         # 说明已清理。
@@ -4207,6 +4808,8 @@ class MainWindow(
                     self.xx_label.setText("X: {:.2f}".format(self.virtual_position[0]))
                     self.yy_label.setText("Y: {:.2f}".format(self.virtual_position[1]))
                     self.zz_label.setText("Z: {:.2f}".format(self.virtual_position[2]))
+                    if hasattr(self, "_refresh_airway_anatomy_hud"):
+                        self._refresh_airway_anatomy_hud()
 
                     # 说明已清理。
                     # 说明已清理。
@@ -4220,10 +4823,10 @@ class MainWindow(
                     # 说明已清理。
                     if hasattr(self, "endpoint") and self.endpoint is not None:
                         dist = np.linalg.norm(self.virtual_position - self.endpoint)
-                        if dist < 2.0 and not self.has_reached_target:
+                        if (dist < 2.0 and not self.has_reached_target
+                                and getattr(self, 'auto_nav_state', '') not in ('running', 'paused')):
                             self.has_reached_target = True
-                            if getattr(self,'auto_nav_state','') != 'running':
-                                QMessageBox.information(self, "导航提示", "Scope 1 已到达目标点。")
+                            QMessageBox.information(self, "导航提示", "Scope 1 已到达目标点。")
 
                 # 说明已清理。
                 if scope2_pos is not None:
@@ -4279,8 +4882,7 @@ class MainWindow(
             present = (not getattr(self,'is_simulation_mode',False) or self.mujoco_simulator is None
                        or self.mujoco_simulator.presentation_due)
             overview_due = present
-            if (hasattr(getattr(self, 'mujoco_simulator', None), 'blender_session')
-                    and getattr(self, 'auto_nav_state', '') != 'running'):
+            if hasattr(getattr(self, 'mujoco_simulator', None), 'blender_session'):
                 # The VTK navigation overview is auxiliary to the Blender
                 # endoscope. Update poses/feedback above on every state, but
                 # avoid redrawing this extra full scene at the camera rate.
@@ -4507,7 +5109,6 @@ class MainWindow(
         # 说明已清理。
         if actors_to_hide:
             self.virtual_view.render()
-            self.virtual_view.render()
 
         # 说明已清理。
 
@@ -4642,11 +5243,6 @@ class MainWindow(
             cam.SetWindowCenter(0.0, 0.0)
             cam.SetClippingRange(0.1, 40000.0)
 
-        from mujoco_desktop_system.rendering_v2.vtk_mucosa import update_endoscope_lights
-        update_endoscope_lights(self.virtual_view)
-        # 渲染更新。
-        self.virtual_view.render()
-
         # 说明已清理。
         # 说明已清理。
         z_cam = np.array(dir_view, dtype=float)
@@ -4672,12 +5268,35 @@ class MainWindow(
         self.cam_C = cam_pos
         self.cam_z_dir = z_cam
 
+        is_debug = self.virtual_debug_cb.isChecked()
+        need_calc = (
+            bool(getattr(self, "seg_running", False) and getattr(self, "enable_virtual_seg", False))
+            or is_debug
+            or getattr(self, "virt_video_writer", None) is not None
+        )
+        recording_virtual = bool(
+            getattr(self, "is_recording_trajectory", False)
+            and getattr(self, "dual_camera_recorder", None) is not None
+        )
+        need_virtual_render = self.virtual_view.isVisible() or recording_virtual or need_calc
+        if not need_virtual_render:
+            self._virtual_view_dirty = True
+            return
+
+        from mujoco_desktop_system.rendering_v2.vtk_mucosa import update_endoscope_lights
+        update_endoscope_lights(self.virtual_view)
+        # 渲染更新。
+        self.virtual_view.render()
+        self._virtual_view_dirty = False
+        if hasattr(self, "virt_scope_badge"):
+            self.virt_scope_badge.record_frame()
+
         # Pose feedback does not use the optional image segmentation. Avoid
         # depth readbacks while navigating unless requested for debug/recording.
         fast_pose_navigation = (
             getattr(self,'is_simulation_mode',False) and getattr(self,'auto_nav_state','') == 'running'
             and hasattr(getattr(self,'auto_nav_v2',None),'feedback')
-            and not self.virtual_debug_cb.isChecked()
+            and not is_debug
             and not getattr(self,'is_recording_trajectory',False)
             and not getattr(self,'vla_recording',False))
         overlay_names = ('virt_green_actor','virt_box_actor','debug_guide_actor')
@@ -4693,6 +5312,27 @@ class MainWindow(
         if hasattr(self,'_auto_overlay_visibility'):
             del self._auto_overlay_visibility
 
+        if not need_calc:
+            if getattr(self, "_virt_seg_overlays_active", False):
+                self._virt_seg_overlays_active = False
+                self.debug_guide_points.Reset()
+                self.debug_guide_cells.Reset()
+                self.debug_guide_points.Modified()
+                self.debug_guide_cells.Modified()
+                self.debug_guide_poly.Modified()
+                self.virt_green_points.Reset()
+                self.virt_green_cells.Reset()
+                self.virt_green_points.Modified()
+                self.virt_green_cells.Modified()
+                self.virt_green_poly.Modified()
+                self.virt_box_points.Reset()
+                self.virt_box_cells.Reset()
+                self.virt_box_points.Modified()
+                self.virt_box_cells.Modified()
+                self.virt_box_poly.Modified()
+                self.virtual_view.render()
+            return
+
         # 说明已清理。
         if not hasattr(self, "opening_update_counter"):
             self.opening_update_counter = 0
@@ -4700,93 +5340,108 @@ class MainWindow(
 
         if self.opening_update_counter >= 5:
             self.opening_update_counter = 0
+            self._virt_seg_overlays_active = True
 
-            is_debug = self.virtual_debug_cb.isChecked()
-            need_calc = getattr(self, "enable_virtual_seg", False) or is_debug
+            if hasattr(self, "get_virtual_visual_center"):
+                v_centers_list, best_idx, v_mask, v_dist = self.get_virtual_visual_center()
 
-            if need_calc:
-                if hasattr(self, "get_virtual_visual_center"):
-                    v_centers_list, best_idx, v_mask, v_dist = self.get_virtual_visual_center()
-                    
-                    if getattr(self, "is_recording_trajectory", False):
-                        try:
-                            if v_mask is None: mask_bgr = np.zeros((400, 400, 3), dtype=np.uint8)
-                            else: mask_bgr = cv2.cvtColor(v_mask, cv2.COLOR_GRAY2BGR)
+                if getattr(self, "is_recording_trajectory", False):
+                    try:
+                        if v_mask is None: mask_bgr = np.zeros((400, 400, 3), dtype=np.uint8)
+                        else: mask_bgr = cv2.cvtColor(v_mask, cv2.COLOR_GRAY2BGR)
 
-                            if v_dist is None: depth_color = np.zeros((400, 400, 3), dtype=np.uint8)
-                            else:
-                                safe_dist = np.nan_to_num(v_dist, nan=60.0, posinf=60.0, neginf=60.0)
-                                safe_dist = np.clip(safe_dist, 0, 60.0)
-                                depth_norm = (safe_dist / 60.0 * 255).astype(np.uint8)
-                                depth_color = cv2.applyColorMap(depth_norm, cv2.COLORMAP_JET)
+                        if v_dist is None: depth_color = np.zeros((400, 400, 3), dtype=np.uint8)
+                        else:
+                            safe_dist = np.nan_to_num(v_dist, nan=60.0, posinf=60.0, neginf=60.0)
+                            safe_dist = np.clip(safe_dist, 0, 60.0)
+                            depth_norm = (safe_dist / 60.0 * 255).astype(np.uint8)
+                            depth_color = cv2.applyColorMap(depth_norm, cv2.COLORMAP_JET)
 
-                            if mask_bgr.shape[:2] != (400, 400): mask_bgr = cv2.resize(mask_bgr, (400, 400))
-                            if depth_color.shape[:2] != (400, 400): depth_color = cv2.resize(depth_color, (400, 400))
-                            combined_frame = np.hstack([mask_bgr, depth_color])
-                            if combined_frame.shape[:2] != (400, 800): combined_frame = cv2.resize(combined_frame, (800, 400))
-                            if self.virt_video_writer is None and self.virt_video_path:
-                                self.virt_video_writer, codec = open_compatible_avi_writer(
-                                    self.virt_video_path,
-                                    self.virt_video_fps,
-                                    (800, 400),
-                                )
-                                print(f">>> [Record] VirtualMask codec: {codec}")
-                            self.virt_video_writer.write(combined_frame)
-                        except Exception as e:
-                            print(f"写入虚拟视频失败: {e}")
+                        if mask_bgr.shape[:2] != (400, 400): mask_bgr = cv2.resize(mask_bgr, (400, 400))
+                        if depth_color.shape[:2] != (400, 400): depth_color = cv2.resize(depth_color, (400, 400))
+                        combined_frame = np.hstack([mask_bgr, depth_color])
+                        if combined_frame.shape[:2] != (400, 800): combined_frame = cv2.resize(combined_frame, (800, 400))
+                        if self.virt_video_writer is None and self.virt_video_path:
+                            self.virt_video_writer, codec = open_async_avi_writer(
+                                self.virt_video_path,
+                                self.virt_video_fps,
+                                (800, 400),
+                                name="virt-mask-avi",
+                            )
+                            print(f">>> [Record] VirtualMask codec: {codec}")
+                        self.virt_video_writer.write(combined_frame)
+                    except Exception as e:
+                        print(f"写入虚拟视频失败: {e}")
 
-                    guide_uv = self.get_path_lookahead_uv()
-                    self.debug_guide_points.Reset()
-                    self.debug_guide_cells.Reset()
-                    if guide_uv is not None:
-                        gu, gv = guide_uv
-                        w = self.virtual_view.width()
-                        h = self.virtual_view.height()
-                        gx_px = gu * w
-                        gy_vtk = h - (gv * h)
-                        pid = self.debug_guide_points.InsertNextPoint(gx_px, gy_vtk, 0)
-                        self.debug_guide_cells.InsertNextCell(1)
-                        self.debug_guide_cells.InsertCellPoint(pid)
-                    self.debug_guide_points.Modified()
-                    self.debug_guide_cells.Modified()
-                    self.debug_guide_poly.Modified()
+                guide_uv = self.get_path_lookahead_uv()
+                self.debug_guide_points.Reset()
+                self.debug_guide_cells.Reset()
+                if guide_uv is not None:
+                    gu, gv = guide_uv
+                    w = self.virtual_view.width()
+                    h = self.virtual_view.height()
+                    gx_px = gu * w
+                    gy_vtk = h - (gv * h)
+                    pid = self.debug_guide_points.InsertNextPoint(gx_px, gy_vtk, 0)
+                    self.debug_guide_cells.InsertNextCell(1)
+                    self.debug_guide_cells.InsertCellPoint(pid)
+                self.debug_guide_points.Modified()
+                self.debug_guide_cells.Modified()
+                self.debug_guide_poly.Modified()
 
-                    self.virt_green_points.Reset()
-                    self.virt_green_cells.Reset()
-                    self.virt_box_points.Reset()
-                    self.virt_box_cells.Reset()
+                self.virt_green_points.Reset()
+                self.virt_green_cells.Reset()
+                self.virt_box_points.Reset()
+                self.virt_box_cells.Reset()
 
-                    if v_centers_list:
-                        w = self.virtual_view.width()
-                        h = self.virtual_view.height()
-                        for i, (u_norm, v_norm) in enumerate(v_centers_list):
-                            x_px = u_norm * w
-                            y_vtk = h - (v_norm * h)
-                            pid = self.virt_green_points.InsertNextPoint(x_px, y_vtk, 0)
-                            self.virt_green_cells.InsertNextCell(1)
-                            self.virt_green_cells.InsertCellPoint(pid)
-                            if i == best_idx:
-                                r = 20
-                                p0, p1 = (x_px - r, y_vtk - r), (x_px + r, y_vtk - r)
-                                p2, p3 = (x_px + r, y_vtk + r), (x_px - r, y_vtk + r)
-                                base_id = self.virt_box_points.GetNumberOfPoints()
-                                for p in [p0, p1, p2, p3]: self.virt_box_points.InsertNextPoint(p[0], p[1], 0)
-                                for pair in [(0,1), (1,2), (2,3), (3,0)]:
-                                    line = vtk.vtkLine()
-                                    line.GetPointIds().SetId(0, base_id + pair[0])
-                                    line.GetPointIds().SetId(1, base_id + pair[1])
-                                    self.virt_box_cells.InsertNextCell(line)
-                                self.virtual_center_cache = (u_norm, v_norm)
+                if v_centers_list:
+                    w = self.virtual_view.width()
+                    h = self.virtual_view.height()
+                    for i, (u_norm, v_norm) in enumerate(v_centers_list):
+                        x_px = u_norm * w
+                        y_vtk = h - (v_norm * h)
+                        pid = self.virt_green_points.InsertNextPoint(x_px, y_vtk, 0)
+                        self.virt_green_cells.InsertNextCell(1)
+                        self.virt_green_cells.InsertCellPoint(pid)
+                        if i == best_idx:
+                            r = 20
+                            p0, p1 = (x_px - r, y_vtk - r), (x_px + r, y_vtk - r)
+                            p2, p3 = (x_px + r, y_vtk + r), (x_px - r, y_vtk + r)
+                            base_id = self.virt_box_points.GetNumberOfPoints()
+                            for p in [p0, p1, p2, p3]: self.virt_box_points.InsertNextPoint(p[0], p[1], 0)
+                            for pair in [(0,1), (1,2), (2,3), (3,0)]:
+                                line = vtk.vtkLine()
+                                line.GetPointIds().SetId(0, base_id + pair[0])
+                                line.GetPointIds().SetId(1, base_id + pair[1])
+                                self.virt_box_cells.InsertNextCell(line)
+                            self.virtual_center_cache = (u_norm, v_norm)
 
-                    self.virt_green_points.Modified()
-                    self.virt_green_cells.Modified()
-                    self.virt_green_poly.Modified()
-                    self.virt_box_points.Modified()
-                    self.virt_box_cells.Modified()
-                    self.virt_box_poly.Modified()
+                self.virt_green_points.Modified()
+                self.virt_green_cells.Modified()
+                self.virt_green_poly.Modified()
+                self.virt_box_points.Modified()
+                self.virt_box_cells.Modified()
+                self.virt_box_poly.Modified()
 
-                    if is_debug and self.virt_debug_window:
-                        self.virt_debug_window.update_image(v_mask, v_dist)
+                if is_debug and self.virt_debug_window:
+                    self.virt_debug_window.update_image(v_mask, v_dist)
+
+    def _on_workspace_tab_changed(self, index: int):
+        """Immediately flush deferred Control-tab viewports and curves upon tab switch."""
+        if index != 1 or getattr(self, "_is_closing", False):
+            return
+        if hasattr(self, "_flush_deferred_motor_plot"):
+            self._flush_deferred_motor_plot()
+        if getattr(self, "_virtual_view_dirty", False):
+            self._update_virtual_camera_logic()
+        if getattr(self, "is_simulation_mode", False) and getattr(self, "mujoco_simulator", None) is not None:
+            self.update_simulated_camera_frame()
+        elif getattr(self, "latest_real_frame_bgr", None) is not None and self.actual_view.isVisible():
+            show_camera_frame(
+                self.actual_view,
+                self.latest_real_frame_bgr,
+                (self.centroid_overlay, self.nav_overlay),
+            )
 
     def extract_points_from_labels(self,label_grid):
         points = []
@@ -4861,6 +5516,9 @@ class MainWindow(
 
     def route_plan(self):
         try:
+            simulator = getattr(self, 'mujoco_simulator', None)
+            if self.is_simulation_mode and hasattr(simulator, 'hold_for_route_planning'):
+                simulator.hold_for_route_planning()
             centerline_path = self._resolve_centerline_iges_path()
             self.all_points = self.read_iges(centerline_path)
             valid_lines = [np.asarray(points, dtype=float) for points in self.all_points if len(points) > 0]
@@ -4892,7 +5550,7 @@ class MainWindow(
                     self.safe_branch_planner = SafeBranchPlanner()
                 self.auto_nav_safe_path, self.auto_nav_safe_target_metadata = self.safe_branch_planner.plan(self.smoothpath)
                 from path_clearance_guide import optimize_guide
-                self.auto_nav_feedback_path,self.auto_nav_guide_metadata = optimize_guide(self.smoothpath)
+                self.auto_nav_feedback_path,self.auto_nav_guide_metadata = optimize_guide(self.smoothpath, self.safe_branch_planner)
                 print("净空参考终点距原末端的沿路径差值（不裁剪导航路径）: "
                       f"{self.auto_nav_safe_target_metadata['candidate_setback_along_path_mm']:.2f} mm；仍需动态验证")
         except Exception as e:
@@ -5270,9 +5928,13 @@ class MainWindow(
         if not ret: return
         self.latest_real_frame_bgr = frame.copy()
 
-        if not self._is_closing:
+        if not self._is_closing and self.actual_view.isVisible():
             show_camera_frame(self.actual_view, frame,
                               (self.centroid_overlay, self.nav_overlay))
+            if hasattr(self, "actual_scope_badge"):
+                fh, fw = frame.shape[:2]
+                self.actual_scope_badge.set_resolution(fw, fh)
+                self.actual_scope_badge.record_frame()
         # 说明已清理。
         if self.seg_running and hasattr(self, 'seg_queue'):
             try:
@@ -5285,14 +5947,17 @@ class MainWindow(
             except Exception:
                 pass
     def toggle_segmentation(self, checked: bool):
-
+        from workbench_i18n import tr
+        self.seg_button.setObjectName("primaryButton" if checked else "")
+        self.seg_button.style().unpolish(self.seg_button)
+        self.seg_button.style().polish(self.seg_button)
         if checked:
             # 启动分割。
-            self.seg_button.setText("停止分割")
+            self.seg_button.setText("● " + tr("seg_stop"))
             self.start_segmentation()
         else:
             # 停止分割。
-            self.seg_button.setText("开始分割")
+            self.seg_button.setText("● " + tr("seg_start"))
             self.stop_segmentation()
 
     def start_segmentation(self):
@@ -5338,6 +6003,8 @@ class MainWindow(
         self.seg_running = False
         if self.seg_worker is not None:
             self.seg_worker.stop()
+        if hasattr(self, "virt_scope_badge"):
+            self.virt_scope_badge.update_lumen(None, None)
         self.centroid_overlay.set_centroids([])
 
     def perform_robust_matching(self, real_centroids, virtual_target_uv):
@@ -5374,13 +6041,7 @@ class MainWindow(
                 min_dist = dist
                 best_idx = i
 
-        # ==========================================================
-        # ====== 绛栫暐 C: 瀹芥澗鍖归厤 (閽堝鎮ㄥ浘鐗囦腑鐨勬儏鍐? ======
-        # ==========================================================
-        # 说明已清理。
-        # 说明已清理。
-        # 说明已清理。
-
+        # 策略 C: 宽松距离匹配
         LOOSE_THRESHOLD = 0.3
         STRICT_THRESHOLD = 0.2
 
@@ -5394,6 +6055,11 @@ class MainWindow(
         else:
             # 说明已清理。
             return -1, "GHOST", (g_u, g_v)
+    def showEvent(self, event):
+        super().showEvent(event)
+        from workbench_style import apply_native_window_icon
+        apply_native_window_icon(self)
+
     def closeEvent(self, event):
         print("[Exit] 正在退出...")
         self._is_closing = True
@@ -5402,10 +6068,22 @@ class MainWindow(
             self.real_sync_worker.join(timeout=3.0)
         if hasattr(self, 'sync_ui_timer'):
             self.sync_ui_timer.stop()
+        if hasattr(self, '_chrome_timer'):
+            self._chrome_timer.stop()
+        if hasattr(self, '_resize_scale_timer'):
+            self._resize_scale_timer.stop()
+        if getattr(self, '_settings_dialog', None) is not None:
+            self._settings_dialog.close()
 
         # 说明已清理。
         if hasattr(self, 'timer'): self.timer.stop()
         if hasattr(self, 'video_timer'): self.video_timer.stop()
+        if getattr(self, 'cap', None) is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
         self.is_recording_trajectory = False
         self.stop_dual_camera_recording()
         for writer_name in ("real_video_writer", "virt_video_writer"):
@@ -5417,22 +6095,21 @@ class MainWindow(
             self.stop_vla_episode()
         self.stop_auto_navigation()
 
-        # 2. 鍋滄 NDI Tracker
+        # 停止 NDI Tracker
         if hasattr(self, "tracker_wrapper") and self.tracker_wrapper:
             try:
                 self.tracker_wrapper.stop_tracking()
-            except:
+            except Exception:
                 pass
 
         if hasattr(self, "mujoco_simulator") and self.mujoco_simulator:
             try:
                 self.mujoco_simulator.close()
-            except:
+            except Exception:
                 pass
 
-        # 说明已清理。
         if hasattr(self, "seg_worker") and self.seg_worker:
-            self.seg_worker.stop()  # 鎶?_running 璁句负 False
+            self.seg_worker.stop()
 
         # 说明已清理。
         if hasattr(self, "debug_window") and self.debug_window:
@@ -5440,6 +6117,7 @@ class MainWindow(
         if hasattr(self, "virt_debug_window") and self.virt_debug_window:
             self.virt_debug_window.close()
         if hasattr(self, "mujoco_pick_window") and self.mujoco_pick_window:
+            self.mujoco_pick_window._force_close = True
             self.mujoco_pick_window.close()
         if getattr(self, "navigation_target_window", None):
             self.navigation_target_window.close()
@@ -5468,6 +6146,16 @@ def main():
     if "--replay-session" in sys.argv:
         from experiment_reproduction import run_from_cli
         return run_from_cli(sys.modules[__name__])
+    from workbench_style import set_windows_app_user_model_id
+    set_windows_app_user_model_id()
+    if hasattr(QtCore.Qt, "AA_EnableHighDpiScaling"):
+        QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
+    if hasattr(QtCore.Qt, "AA_UseHighDpiPixmaps"):
+        QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps, True)
+    if hasattr(QtGui.QGuiApplication, "setHighDpiScaleFactorRoundingPolicy"):
+        QtGui.QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
     app = QtWidgets.QApplication(sys.argv)
     apply_product_style(app)
     startup = StartupEnvironmentDialog()
@@ -5478,6 +6166,15 @@ def main():
         Queue(),
         mujoco_xml=startup.selected_mujoco_xml,
     )
+    screen = app.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        w = max(1280, int(avail.width() * 0.90))
+        h = max(820, int(avail.height() * 0.90))
+        window.resize(w, h)
+        window.move(avail.x() + (avail.width() - w) // 2, avail.y() + (avail.height() - h) // 2)
+    else:
+        window.resize(1600, 1000)
     window.show()
     sys.exit(app.exec_())
 

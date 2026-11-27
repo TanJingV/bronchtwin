@@ -65,8 +65,10 @@ class NavigationProgressWatchdog:
         self.progress_mm = None
         self.last_progress_at = None
 
-    def stalled(self, progress_mm, now):
-        if self.progress_mm is None or progress_mm >= self.progress_mm + self.minimum_progress_mm:
+    def stalled(self, progress_mm, now, *, parked=False):
+        # A deliberate zero-feed dwell can last a full breathing cycle.
+        # Start the no-progress clock again when forward tracking resumes.
+        if parked or self.progress_mm is None or progress_mm >= self.progress_mm + self.minimum_progress_mm:
             self.progress_mm = float(progress_mm)
             self.last_progress_at = float(now)
         return now - self.last_progress_at >= self.timeout_s
@@ -271,24 +273,19 @@ class AdaptiveRecedingHorizonNavigator:
         station = self.cumulative[target_index]
         start = max(0, int(np.searchsorted(self.cumulative,station-25.))-1)
         end = min(len(self.path)-1,int(np.searchsorted(self.cumulative,station+20.))+1)
-        best_distance = float("inf")
-        best_s = self.cumulative[max(0, target_index - 1)]
-        best_point = self.path[max(0, target_index - 1)]
-        for segment in range(start, end):
-            delta = self.path[segment + 1] - self.path[segment]
-            length_sq = float(np.dot(delta, delta))
-            alpha = float(np.clip(
-                np.dot(position - self.path[segment], delta) / max(length_sq, 1e-9),
-                0.0,
-                1.0,
-            ))
-            point = self.path[segment] + alpha * delta
-            distance = float(np.linalg.norm(position - point))
-            if distance < best_distance:
-                best_distance = distance
-                best_s = self.cumulative[segment] + alpha * self.segment_lengths[segment]
-                best_point = point
-        return best_s, best_distance, best_point
+        if end <= start:
+            return self.cumulative[start], float('inf'), self.path[start]
+        starts = self.path[start:end]
+        delta = self.path[start+1:end+1] - starts
+        length_sq = np.einsum('ij,ij->i', delta, delta)
+        alpha = np.clip(np.einsum('ij,ij->i', position - starts, delta) / np.maximum(length_sq, 1e-9), 0., 1.)
+        projections = starts + alpha[:, None] * delta
+        offsets = projections - position
+        distance_sq = np.einsum('ij,ij->i', offsets, offsets)
+        nearest = int(np.argmin(distance_sq))
+        segment = start + nearest
+        progress = self.cumulative[segment] + alpha[nearest] * self.segment_lengths[segment]
+        return progress, math.sqrt(distance_sq[nearest]), projections[nearest]
 
     def _candidate_commands(self, direction, magnitude, curvature_severity, max_step, reverse):
         if reverse:

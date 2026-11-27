@@ -21,14 +21,15 @@ def main():
         except ImportError as error:
             unavailable.append(f'{name}: {error}')
     if unavailable:
-        raise RuntimeError('运行依赖不完整，请运行 setup.ps1：\n' + '\n'.join(unavailable))
+        raise RuntimeError('运行依赖不完整：\n' + '\n'.join(unavailable))
     from mujoco_desktop_system.modeling_v2.engine_identity import engine_identity
     from mujoco_desktop_system.modeling_v2.legacy_compat import (
         configure_legacy_model, validate_legacy_control_layout,
     )
     root = Path(__file__).resolve().parents[2]
     profile = json.loads((root/'mujoco_desktop_system/modeling_v2/legacy_model_profile.json').read_text(encoding='utf-8'))
-    manifest = json.loads((root/profile['engine_manifest']).read_text(encoding='utf-8'))
+    from .bootstrap import engine_manifest_path
+    manifest = json.loads(engine_manifest_path(profile).read_text(encoding='utf-8'))
     identity = engine_identity()
     if identity['binary_sha256'] != manifest['binary_sha256']:
         raise RuntimeError('实际加载的物理引擎与当前配置不一致')

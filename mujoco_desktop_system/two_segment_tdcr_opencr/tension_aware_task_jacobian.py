@@ -43,7 +43,7 @@ class TensionAwareTaskObserver(TendonTaskObserver):
             raise ValueError('Tension-aware response requires fixed-gain affine stateless actuators')
         self.last_tendon_response = None
 
-    def actuator_linearization(self):
+    def actuator_linearization(self, *, include_motor_map=False):
         """Read the actual fixed-position force law and its piecewise slopes.
 
         ``length_stiffness_n_per_m`` multiplies minus tendon-length change;
@@ -87,7 +87,7 @@ class TensionAwareTaskObserver(TendonTaskObserver):
                               for group in model.actuator_group[ids]])
         force_active &= ~disabled
         clipped[disabled] = 0.
-        return dict(raw_force_n=raw.copy(), predicted_clipped_force_n=clipped,
+        law = dict(raw_force_n=raw.copy(), predicted_clipped_force_n=clipped,
             measured_force_n=np.asarray(data.actuator_force[ids]).copy(),
             force_active=force_active, control_active=control_active,
             force_boundary=force_boundary, control_boundary=control_boundary,
@@ -96,6 +96,14 @@ class TensionAwareTaskObserver(TendonTaskObserver):
             control_gain_n_per_m=gain*force_active*control_active,
             actuator_numbers=(np.arange(len(ids))+1),
             boundary_policy='zero two-sided slope; inward one-sided response is not excluded')
+        if include_motor_map:
+            # Finite compass changes can bring a force back inside its range.
+            # These slopes apply at fixed q/v and inside the control bounds.
+            law.update(raw_force_motor_jacobian_n=gain[:, None] * self._inputs,
+                       ctrl_motor_jacobian_m=self._inputs.copy(), actual_ctrl_m=ctrl,
+                       control_bounds_m=control_bounds, force_bounds_n=force_bounds,
+                       control_limited=control_limited, force_limited=force_limited)
+        return law
 
     def _joint_response(self):
         model, data = self.model, self.data

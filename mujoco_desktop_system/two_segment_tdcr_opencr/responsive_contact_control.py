@@ -32,6 +32,7 @@ class ResponsiveContactController(NavigationContactGuard):
         # None retains manual contact feedback; automatic navigation selects a
         # positive speed. Zero stops automatic feed without a contact retreat.
         self.constant_forward_speed_m_s = None
+        self.progress_navigation = False
         self.velocity_feedforward = False
         self.velocity_servo_enabled = False
         self.velocity_integral_gain = 8000.  # N per metre of integrated speed error
@@ -58,14 +59,55 @@ class ResponsiveContactController(NavigationContactGuard):
         self.automatic_geometry_limits_enabled = False
         self._solved_wall_force_n = None
         self._solved_wall_force_time = None
+        self._navigation_hold_since_s = None
         self.kinematic_update = None
         self.adaptive_contact_steps_enabled = False
+        self.fixed_navigation_step = False
         self.last_planned_substeps = 1
         self.max_planned_substeps = 1
         self.planned_physics_steps = 0
         self.predicted_substep_motion_m = 0.
         self.fallback_timestep_s = None
         self.fallback_steps = 0
+        self._navigation_solver_settings = None
+        self._navigation_last_contact_s = None
+        self._navigation_newton_until_s = None
+
+    def _restore_navigation_solver(self):
+        settings = getattr(self, '_navigation_solver_settings', None)
+        if settings is not None:
+            self.model.opt.solver, self.model.opt.tolerance = settings
+        self._navigation_solver_settings = None
+        self._navigation_last_contact_s = None
+        self._navigation_newton_until_s = None
+
+    def _prepare_navigation_solver(self):
+        """Resolve loaded 2 ms steps accurately, retaining the free-motion cost.
+
+        CG's small objective improvement can hide a residual large enough to
+        shake the light active section. Tighten numerical accuracy in contact;
+        if CG exhausts its existing iteration budget, use Newton for 100 ms.
+        This changes no stiffness, damping, force limit or contact parameter.
+        """
+        if not (self.fixed_navigation_step and self.constant_forward_speed_m_s is not None):
+            self._restore_navigation_solver()
+            return
+        opt = self.model.opt
+        if self._navigation_solver_settings is None:
+            self._navigation_solver_settings = (int(opt.solver), float(opt.tolerance))
+        solver, tolerance = self._navigation_solver_settings
+        now = float(self.data.time)
+        if self.contact_count:
+            self._navigation_last_contact_s = now
+        loaded = (self._navigation_last_contact_s is not None
+                  and now - self._navigation_last_contact_s < .1)
+        if loaded:
+            opt.tolerance = min(tolerance, 1e-14)
+            fallback = (self._navigation_newton_until_s is not None
+                        and now < self._navigation_newton_until_s)
+            opt.solver = mujoco.mjtSolver.mjSOL_NEWTON if fallback else solver
+        else:
+            opt.solver, opt.tolerance = solver, tolerance
 
     def _split_dynamics(self):
         return (self.constant_forward_speed_m_s is not None
@@ -97,6 +139,10 @@ class ResponsiveContactController(NavigationContactGuard):
         # the last solved physical step, not the newly detected contact list.
         self._solved_wall_force_n = self._wall_normal_force(self._wall_contact_indices())
         self._solved_wall_force_time = stamp
+        if (self._navigation_solver_settings is not None and self.contact_count
+                and self.model.opt.solver == mujoco.mjtSolver.mjSOL_CG
+                and np.max(self.data.solver_niter, initial=0) >= self.model.opt.iterations):
+            self._navigation_newton_until_s = float(self.data.time) + .1
 
     def _wall_contact_indices(self):
         # MuJoCo exposes these as views of the existing contact array. Reading
@@ -137,24 +183,65 @@ class ResponsiveContactController(NavigationContactGuard):
             force += max(0., float(self._force[0]))
         return force
 
-    def set_constant_forward_speed(self, speed_mm_s):
+    def _stationary_hold_compensation(self, speed):
+        """Match the last measured hold effort when the slide resumes motion."""
+        stamp = self._solved_wall_force_time
+        if (not self.fixed_navigation_step or not self.velocity_servo_enabled or self.stability_fault
+                or self._navigation_hold_since_s is None or stamp is None
+                or stamp < self._navigation_hold_since_s - 1e-12
+                or not 0. <= self.data.time - stamp <= self.model.opt.timestep + 1e-12):
+            return 0.
+        wall_force = self._solved_wall_force_n
+        velocity = float(self.data.qvel[self.qvel_id])
+        held = float(self.data.actuator_force[self.actuator_id])
+        if (wall_force is None or not 0. <= wall_force < self.release_force_n
+                or not self.penetration_m <= self.release_penetration_m
+                or not abs(velocity) < .001 or not np.isfinite(held)):
+            return 0.
+        kv = -float(self.model.actuator_biasprm[self.actuator_id, 2])
+        return float(np.clip(held - kv * (speed - velocity), 0., self.release_force_n))
+
+    def set_constant_forward_speed(self, speed_mm_s, *, entering_navigation=False):
         speed = None if speed_mm_s is None else float(speed_mm_s) / 1000.
-        if speed is not None and (not np.isfinite(speed) or speed < 0.):
-            raise ValueError('Constant forward speed must be finite and nonnegative')
-        if speed != self.constant_forward_speed_m_s:
+        recovery = bool(self.progress_navigation)
+        if speed is not None and (not np.isfinite(speed) or speed < (-.008 if recovery else 0.)):
+            raise ValueError('Navigation speed is outside the permitted forward/recovery range')
+        previous = self.constant_forward_speed_m_s
+        if speed is not None and speed < 0.:
+            if entering_navigation or previous is None or previous >= 0.:
+                self.set_constant_forward_speed(0., entering_navigation=True)
+            self.constant_forward_speed_m_s = speed
+            self._navigation_hold_since_s = None
+            return
+        if previous is not None and previous < 0.:
+            self.constant_forward_speed_m_s = 0.
+            entering_navigation = True
+        if speed is None:
+            self._restore_navigation_solver()
+        if entering_navigation or speed != self.constant_forward_speed_m_s:
+            previous = self.constant_forward_speed_m_s
             if (speed is None) != (self.constant_forward_speed_m_s is None):
                 self.invalidate()
                 self._solved_wall_force_n = self._solved_wall_force_time = None
             reset_reference = self.constant_forward_speed_m_s in (None,0.) or speed in (None,0.)
             self.constant_forward_speed_m_s = speed
             self.release_anchor_m = self.release_clear_since_s = None
-            if reset_reference:
-                self.velocity_integral_force_n = 0.
+            if entering_navigation or reset_reference:
+                self.velocity_integral_force_n = (
+                    self._stationary_hold_compensation(speed)
+                    if self.enabled and not entering_navigation and previous == 0. and speed else 0.)
                 self.command = float(self.data.qpos[self.qpos_id]) if self.enabled else 0.
                 if self.enabled:
                     self.data.ctrl[self.actuator_id] = self.command
+            elif not recovery and self.fixed_navigation_step and speed <= .5 * previous and self.velocity_integral_force_n > 0.:
+                # A large speed cut unloads stored thrust. Small corrections
+                # must preserve the thrust supporting a sustained axial load.
+                self.velocity_integral_force_n *= speed / previous
+            self._navigation_hold_since_s = (float(self.data.time) if speed == 0. and
+                (entering_navigation or (self.fixed_navigation_step and self.velocity_servo_enabled)) else None)
 
     def reset(self):
+        self._restore_navigation_solver()
         super().reset()
         self.velocity_integral_force_n = 0.
         self.release_anchor_m = None
@@ -164,7 +251,9 @@ class ResponsiveContactController(NavigationContactGuard):
         self.last_rejection = None
         self.budget_rejections = 0
         self._solved_wall_force_n = self._solved_wall_force_time = None
+        self._navigation_hold_since_s = None
         self.last_planned_substeps = self.max_planned_substeps = 1
+        self.fixed_navigation_step = False
         self.planned_physics_steps = 0
         self.predicted_substep_motion_m = 0.
         self.fallback_steps = 0
@@ -240,7 +329,17 @@ class ResponsiveContactController(NavigationContactGuard):
         kv = -float(self.model.actuator_biasprm[aid, 2])
         low, high = self.model.actuator_forcerange[aid]
         error = desired - velocity
+        if self.progress_navigation and desired < 0. and error > max(.010, .25*abs(desired)):
+            self.velocity_integral_force_n = max(0., self.velocity_integral_force_n)
+        if desired >= 0. and self.fixed_navigation_step and -error > max(.010, .25 * abs(desired)):
+            # After a release, let the actuator brake actual overspeed. Ignore
+            # small tracking ripple within 25% of the target or 10 mm/s.
+            self.velocity_integral_force_n = min(0., self.velocity_integral_force_n)
         candidate = self.velocity_integral_force_n + self.velocity_integral_gain * error * self.model.opt.timestep
+        if not self.progress_navigation and self.fixed_navigation_step and self.normal_force_n > self.release_force_n and error > 0.:
+            # A loaded wall must not wind up more forward thrust during a
+            # stall. Negative integral can still unwind toward zero.
+            candidate = min(candidate, max(0., self.velocity_integral_force_n))
         demand = kv * error + candidate
         # Integrate load compensation only while unsaturated, or when the error
         # unwinds saturation. Pausing/resetting also clears this stored effort.
@@ -258,8 +357,12 @@ class ResponsiveContactController(NavigationContactGuard):
         if not self.enabled:
             return
         self.observe()
+        self._prepare_navigation_solver()
         actual = float(self.data.qpos[self.qpos_id])
         if self.constant_forward_speed_m_s is not None:
+            if self.progress_navigation and self.constant_forward_speed_m_s < 0.:
+                self._apply_velocity_servo(actual)
+                return
             if self.constant_forward_speed_m_s > 0.:
                 if self.velocity_servo_enabled:
                     self._apply_velocity_servo(actual)
@@ -308,8 +411,10 @@ class ResponsiveContactController(NavigationContactGuard):
         endpoints = self._capsule_endpoints() if geometric_limits else None
         warnings = d.warning.number.copy()
         start_time = float(d.time)
+        can_refine = (not self.fixed_navigation_step and self.fallback_timestep_s is not None
+                      and self.fallback_timestep_s > 0. and dt > self.fallback_timestep_s + 1e-12)
         old_penetration = (self._wall_penetration(self._wall_contact_indices())
-                           if self.fallback_timestep_s else 0.)
+                           if can_refine else 0.)
         self.before_step()
         # Position and velocity stages are current from the preceding forward.
         # Controls/applied forces are evaluated anew by step2.
@@ -331,7 +436,7 @@ class ResponsiveContactController(NavigationContactGuard):
         warning = not np.array_equal(warnings, d.warning.number)
         clock_ok = abs(float(d.time)-start_time-dt) < 1e-9
         motion_limit = min(self.max_geom_motion_m, self.max_geom_speed_m_s*dt)
-        refine_contact = (bool(self.fallback_timestep_s) and dt > self.fallback_timestep_s + 1e-12
+        refine_contact = (can_refine
                           and peak > min(.00075, max(.0001, self.wall_surface_reserve_m))
                           and peak > old_penetration + .000025)
         valid = (finite and not warning and clock_ok and not refine_contact and (not geometric_limits or
@@ -354,6 +459,9 @@ class ResponsiveContactController(NavigationContactGuard):
              self._solved_wall_force_n, self._solved_wall_force_time) = feedback
             self._prepare_dynamics()
 
+        # In fixed-step navigation the enclosing interval owns the one rollback.
+        if self.fixed_navigation_step:
+            return False
         restore()
         if depth < 4 and not warning and finite and clock_ok:
             self.subdivisions += 1
@@ -439,10 +547,11 @@ class ResponsiveContactController(NavigationContactGuard):
         try:
             if not self._prepared_is_current():
                 self._prepare_dynamics()
-            self.last_planned_substeps = self._planned_substeps(dt)
+            self.last_planned_substeps = 1 if self.fixed_navigation_step else self._planned_substeps(dt)
             self.max_planned_substeps = max(self.max_planned_substeps, self.last_planned_substeps)
             accepted = self._planned_interval(dt, self.last_planned_substeps)
-            if (not accepted and not self.budget_exhausted and self.fallback_timestep_s
+            if (not self.fixed_navigation_step and not accepted and not self.budget_exhausted
+                    and self.fallback_timestep_s
                     and dt > self.fallback_timestep_s + 1e-12):
                 # Failed trials already rolled back the entire interval. Retry
                 # it transactionally with steps no larger than the fine limit.
@@ -464,6 +573,8 @@ class ResponsiveContactController(NavigationContactGuard):
             elif not self.budget_exhausted:
                 self.blocked_steps += 1
                 self.stability_fault = self.last_rejection or 'invalid_step'
+                if self.fixed_navigation_step:
+                    self.stability_fault = f'fixed_navigation_step_{dt*1000:g}ms_{self.stability_fault}'
             self.observe()
             return accepted
         finally:
@@ -477,6 +588,7 @@ class ResponsiveContactController(NavigationContactGuard):
         result['controller'] = 'continuous_contact_feedback'
         result['hard_penetration_bound_enforced'] = self._geometric_limits_enabled()
         result['stability_fault'] = self.stability_fault
+        result['fixed_navigation_step'] = self.fixed_navigation_step
         result['last_rejection'] = self.last_rejection
         result['fine_step_fallbacks'] = self.fallback_steps
         result['integration_budget_retries'] = self.budget_rejections
