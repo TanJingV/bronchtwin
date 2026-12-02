@@ -2846,8 +2846,13 @@ class StartupEnvironmentDialog(QtWidgets.QDialog):
         model_label.setObjectName("fieldLabel")
         self.model_combo = QComboBox()
         self._populate_models()
+        self.ct_build_btn = QPushButton(tr("ct_from_scan_btn"))
+        self.ct_build_btn.setObjectName("chipButton")
+        self.ct_build_btn.setToolTip(tr("ct_builder_tip"))
+        self.ct_build_btn.clicked.connect(self._open_ct_builder)
         model_row.addWidget(model_label)
         model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.ct_build_btn)
         layout.addWidget(model_frame)
 
         actions = QHBoxLayout()
@@ -2864,7 +2869,8 @@ class StartupEnvironmentDialog(QtWidgets.QDialog):
         layout.addLayout(actions)
         self._set_mode("real")
 
-    def _populate_models(self):
+    def _populate_models(self, select_xml=None):
+        from ct_reconstruction import list_generated_ct_models
         self.model_combo.clear()
         meshes_dir = os.path.join(PROJECT_ROOT, "meshes")
         if os.path.isdir(meshes_dir):
@@ -2874,9 +2880,25 @@ class StartupEnvironmentDialog(QtWidgets.QDialog):
                     self.model_combo.addItem(name, path)
         if self.model_combo.findData(DEFAULT_MUJOCO_XML) < 0 and os.path.exists(DEFAULT_MUJOCO_XML):
             self.model_combo.addItem(os.path.basename(DEFAULT_MUJOCO_XML), DEFAULT_MUJOCO_XML)
-        default_index = self.model_combo.findData(DEFAULT_MUJOCO_XML)
+        for ct_m in list_generated_ct_models():
+            xml_p = ct_m["mujoco_xml_path"]
+            label = f"[CT] {ct_m.get('model_name', ct_m.get('model_id'))} ({ct_m.get('branch_count', '?')}分支 / {ct_m.get('terminal_count', '?')}靶点)"
+            self.model_combo.addItem(label, xml_p)
+        target = select_xml or DEFAULT_MUJOCO_XML
+        default_index = -1
+        for i in range(self.model_combo.count()):
+            if os.path.normcase(str(self.model_combo.itemData(i))) == os.path.normcase(str(target)):
+                default_index = i
+                break
         if default_index >= 0:
             self.model_combo.setCurrentIndex(default_index)
+
+    def _open_ct_builder(self):
+        from ct_modeling_dialog import CTModelingDialog
+        dlg = CTModelingDialog(self, current_xml_path=self.model_combo.currentData() or DEFAULT_MUJOCO_XML)
+        if dlg.exec_() == QtWidgets.QDialog.Accepted and dlg.selected_xml_path:
+            self._set_mode("simulation")
+            self._populate_models(select_xml=dlg.selected_xml_path)
 
     def _set_mode(self, mode):
         self.selected_environment = mode
@@ -2971,7 +2993,12 @@ class MainWindow(
         self.sim_candidate_em_point = None
         self.all_points = []
         self.smoothpath = []
-        self.endpoint = [50.776901, 144.23911, 39.526905]
+        from ct_reconstruction import find_ct_model_manifest_for_xml
+        _init_ct = find_ct_model_manifest_for_xml(self.mujoco_xml_path)
+        if _init_ct and _init_ct.get("sample_terminals_mm"):
+            self.endpoint = list(_init_ct["sample_terminals_mm"][0])
+        else:
+            self.endpoint = [50.776901, 144.23911, 39.526905]
         self.ready_control = False
         self.axis_history_len = 500
 
@@ -3109,9 +3136,10 @@ class MainWindow(
         self._ui_prefs = get_preferences()
         self.setWindowTitle(tr("app_title"))
 
-        # 1. 精密仪器顶栏 (50px)：工况指示 | 居中带图标分段导航 | 呼吸/复位/设置
+        # 1. 精密仪器顶栏 (50px)：工况指示 | 居中带图标分段导航 | CT建模/呼吸/复位/设置
         self.instrument_top_bar = InstrumentTopBar(self)
         self.instrument_top_bar.settings_requested.connect(self.open_settings_dialog)
+        self.instrument_top_bar.ct_modeling_requested.connect(self.open_ct_modeling_dialog)
         self.instrument_top_bar.reset_requested.connect(self.reset_simulation_environment)
         self.instrument_top_bar.breathing_toggled.connect(self._on_topbar_breathing_toggled)
         self.addToolBar(Qt.TopToolBarArea, self.instrument_top_bar)
@@ -3388,6 +3416,11 @@ class MainWindow(
         plan_txt.addWidget(self.plan_title_lbl)
         plan_txt.addWidget(self.plan_desc_lbl)
         plan_row.addLayout(plan_txt, 1)
+        self.ct_plan_button = QPushButton(tr("ct_from_scan_btn"))
+        self.ct_plan_button.setObjectName("chipButton")
+        self.ct_plan_button.setToolTip(tr("ct_builder_tip"))
+        self.ct_plan_button.clicked.connect(self.open_ct_modeling_dialog)
+        plan_row.addWidget(self.ct_plan_button)
         self.endpoint_button = QPushButton(tr("select_endpoint"))
         self.endpoint_button.clicked.connect(self.select_endpoint_mode)
         plan_row.addWidget(self.endpoint_button)
@@ -3481,7 +3514,7 @@ class MainWindow(
         self.virtual_view = self.virtual_square.interactor
 
         from mujoco_desktop_system.rendering_v2.vtk_mucosa import add_endoscope_lung
-        add_endoscope_lung(self.virtual_view, self.mesh)
+        self.virt_lung_actor = add_endoscope_lung(self.virtual_view, self.mesh)
         self.virt_green_points = vtk.vtkPoints()
         self.virt_green_cells = vtk.vtkCellArray()
         self.virt_green_poly = vtk.vtkPolyData()
@@ -3779,6 +3812,12 @@ class MainWindow(
         self._settings_dialog.raise_()
         self._settings_dialog.activateWindow()
 
+    def open_ct_modeling_dialog(self):
+        from ct_modeling_dialog import CTModelingDialog
+        dlg = CTModelingDialog(self, current_xml_path=getattr(self, "mujoco_xml_path", DEFAULT_MUJOCO_XML))
+        dlg.model_activated.connect(lambda xml_p: self.activate_airway_model_package(xml_p, restart_simulation=True))
+        dlg.exec_()
+
     def _on_topbar_breathing_toggled(self, checked: bool):
         if hasattr(self, "breathing_toggle") and self.breathing_toggle.isEnabled():
             self.breathing_toggle.setChecked(checked)
@@ -4006,6 +4045,9 @@ class MainWindow(
         self.comput_button.setText(tr("run_reg"))
         self.plan_title_lbl.setText(tr("plan_title"))
         self.plan_desc_lbl.setText(tr("plan_desc"))
+        if hasattr(self, "ct_plan_button"):
+            self.ct_plan_button.setText(tr("ct_from_scan_btn"))
+            self.ct_plan_button.setToolTip(tr("ct_builder_tip"))
         self.endpoint_button.setText(tr("select_endpoint"))
         self.pathplan_button.setText(tr("run_pathplan"))
         self.img_source_lbl.setText(tr("img_source"))
@@ -5531,9 +5573,10 @@ class MainWindow(
             self.kdtree = cKDTree(self.centerline_points)
 
             nearest_point_goal, d, i = self.find_nearest_point(self.centerline_points, self.endpoint)
+            start_pt = self._resolve_trachea_start_point()
             path, self.smoothpath, graph = pathplan(
                 self.all_points,
-                [9.1551647, -94.828995, 43.316994],
+                start_pt,
                 nearest_point_goal,
             )
             if self.smoothpath is None or len(self.smoothpath) < 2:
@@ -5546,8 +5589,18 @@ class MainWindow(
             self.auto_nav_feedback_path = None
             if self.is_simulation_mode:
                 from safe_branch_navigation import SafeBranchPlanner
-                if not hasattr(self, "safe_branch_planner"):
-                    self.safe_branch_planner = SafeBranchPlanner()
+                from ct_reconstruction import find_ct_model_manifest_for_xml
+                ct_manifest = find_ct_model_manifest_for_xml(getattr(self, "mujoco_xml_path", None))
+                planner_key = (
+                    ct_manifest["mujoco_xml_path"] if ct_manifest else None,
+                    ct_manifest["centerline_igs_path"] if ct_manifest else None,
+                )
+                if not hasattr(self, "safe_branch_planner") or getattr(self, "_safe_branch_planner_key", None) != planner_key:
+                    self.safe_branch_planner = SafeBranchPlanner(
+                        xml_path=planner_key[0],
+                        centerline_path=planner_key[1],
+                    )
+                    self._safe_branch_planner_key = planner_key
                 self.auto_nav_safe_path, self.auto_nav_safe_target_metadata = self.safe_branch_planner.plan(self.smoothpath)
                 from path_clearance_guide import optimize_guide
                 self.auto_nav_feedback_path,self.auto_nav_guide_metadata = optimize_guide(self.smoothpath, self.safe_branch_planner)

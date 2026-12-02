@@ -37,6 +37,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "breath_on": "呼吸: 开",
         "breath_off": "呼吸: 关",
         "sim_reset": "仿真复位",
+        "ct_builder_btn": "CT 三维建模",
+        "ct_builder_tip": "从肺部 CT 扫描（DICOM / NIfTI / NRRD）生成可仿真与规划导航的 3D 气道模型",
+        "ct_from_scan_btn": "CT 生成 3D 模型…",
         "settings_tooltip": "系统设置（语言 / 外观 / 视口 / 默认设备）",
         "lang_badge": "中",
         # Tabs
@@ -235,6 +238,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "breath_on": "Breath: ON",
         "breath_off": "Breath: OFF",
         "sim_reset": "Reset Sim",
+        "ct_builder_btn": "CT 3D Model",
+        "ct_builder_tip": "Reconstruct simulation-ready 3D airway & centerline models from Lung CT scans",
+        "ct_from_scan_btn": "Build from CT…",
         "settings_tooltip": "System Settings (Language / Theme / Viewport / Hardware)",
         "lang_badge": "EN",
         # Tabs

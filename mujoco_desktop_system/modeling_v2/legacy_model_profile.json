@@ -7,7 +7,7 @@
   "render_profile": "enhanced",
   "process_physics_enabled": true,
   "model_package_manifest": "mujoco_desktop_system/meshes/model_manifest.json",
-  "version": "0.1.0",
+  "version": "2.1.0",
   "engine_manifest": "runtime/engine/manifest.json",
   "classic_model": "mujoco_desktop_system/meshes/cable_robot_bronch_final_seg2.xml",
   "classic_model_sha256": "78e28f0ced03aabf9e82fe4e3efc4283442a592038d35bb957542ac95e97afee",

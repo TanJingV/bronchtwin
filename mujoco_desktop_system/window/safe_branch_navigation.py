@@ -45,9 +45,10 @@ def clearance_prefix(path, clearance, required_mm, inlet_exemption_mm=10.):
 
 
 class SafeBranchPlanner:
-    def __init__(self):
+    def __init__(self, xml_path=None, centerline_path=None):
         root = Path(__file__).resolve().parents[1]
-        xml = ET.parse(root/'meshes/cable_robot_bronch_final_seg2.xml')
+        xml_file = Path(xml_path).resolve() if xml_path else (root/'meshes/cable_robot_bronch_final_seg2.xml')
+        xml = ET.parse(xml_file)
         flex = xml.find('.//flexcomp')
         visual = xml.find('.//geom[@name="bronchial_visual"]')
         tip = xml.find('.//geom[@name="distal_tip_rigid_collision"]')
@@ -55,11 +56,15 @@ class SafeBranchPlanner:
                                 + float(flex.find('contact').get('margin', '0')))
         self.offset = 1000*(np.fromstring(flex.get('pos', '0 0 0'), sep=' ')
                            - np.fromstring(visual.get('pos', '0 0 0'), sep=' '))
+        wall_file = Path(flex.get('file'))
+        if not wall_file.is_absolute():
+            wall_file = (xml_file.parent / wall_file).resolve()
         reader = vtk.vtkSTLReader()
-        reader.SetFileName(str(root/'meshes'/flex.get('file')))
+        reader.SetFileName(str(wall_file))
         reader.Update()
         from export_terminal_branch_trajectories import read_centerline_curves, DEFAULT_INPUT
-        curves = [np.asarray(c)-self.offset for c in read_centerline_curves(DEFAULT_INPUT)]
+        igs_file = str(Path(centerline_path).resolve()) if centerline_path else DEFAULT_INPUT
+        curves = [np.asarray(c)-self.offset for c in read_centerline_curves(igs_file)]
         self.lumen = LumenClearance(reader.GetOutput(), curves)
         # Kept for diagnostic callers; this raw distance describes wall material.
         # Navigation must use clearance(), which also verifies lumen membership.

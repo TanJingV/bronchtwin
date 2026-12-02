@@ -140,6 +140,7 @@ class InstrumentTopBar(QtWidgets.QToolBar):
     """Exact v2 50px top bar: Mode & Links | Centered Icon Segmented Nav | Quick Actions & Settings."""
 
     settings_requested = QtCore.pyqtSignal()
+    ct_modeling_requested = QtCore.pyqtSignal()
     breathing_toggled = QtCore.pyqtSignal(bool)
     reset_requested = QtCore.pyqtSignal()
     page_selected = QtCore.pyqtSignal(int)
@@ -207,7 +208,14 @@ class InstrumentTopBar(QtWidgets.QToolBar):
 
         row.addStretch(1)
 
-        # Right: Breathing toggle + Sim Reset + Divider + Gear Settings Button
+        # Right: CT 3D Modeling + Breathing toggle + Sim Reset + Divider + Gear Settings Button
+        self.ct_btn = QtWidgets.QPushButton("◈ " + tr("ct_builder_btn"))
+        self.ct_btn.setObjectName("chipButton")
+        self.ct_btn.setCursor(Qt.PointingHandCursor)
+        self.ct_btn.setToolTip(tr("ct_builder_tip"))
+        self.ct_btn.clicked.connect(self.ct_modeling_requested.emit)
+        row.addWidget(self.ct_btn)
+
         self.breath_btn = QtWidgets.QPushButton("● " + tr("breath_on"))
         self.breath_btn.setCheckable(True)
         self.breath_btn.setChecked(True)
@@ -337,6 +345,8 @@ class InstrumentTopBar(QtWidgets.QToolBar):
         checked = self.breath_btn.isChecked()
         self.breath_btn.setText(("● " if checked else "○ ") + (tr("breath_on") if checked else tr("breath_off")))
         self.reset_btn.setText(tr("sim_reset"))
+        self.ct_btn.setText("◈ " + tr("ct_builder_btn"))
+        self.ct_btn.setToolTip(tr("ct_builder_tip"))
         self.settings_btn.refresh_text()
 
 

@@ -442,7 +442,8 @@ class SimulationAutomationMixin:
                                                else CoordinatedTaskObserver(sim.tendon_controller))
                 try:
                     from navigation_outlet_guard import MujocoOutletMonitor
-                    monitor = MujocoOutletMonitor(sim.model, sim.data)
+                    active_curves = self.all_points if getattr(self, 'all_points', None) else None
+                    monitor = MujocoOutletMonitor(sim.model, sim.data, curves=active_curves)
                     original = np.asarray(getattr(self, 'auto_nav_original_path', path), dtype=float)
                     monitor.reset(original[-1], route_model_mm=original)
                     self.auto_nav_outlet_monitor = monitor

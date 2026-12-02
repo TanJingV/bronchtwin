@@ -7,9 +7,19 @@ clinical bronchial branch name and generation level (``L0``–``L6``), e.g.
 from __future__ import annotations
 
 from collections import deque
+import json
 import os
+from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
+
+try:
+    from .ct_dl_segmentation import ATM26_SEGMENT_NAMES_ZH_EN
+except ImportError:
+    try:
+        from ct_dl_segmentation import ATM26_SEGMENT_NAMES_ZH_EN
+    except ImportError:
+        ATM26_SEGMENT_NAMES_ZH_EN = {}
 
 
 class BronchialAnatomyClassifier:
@@ -22,7 +32,9 @@ class BronchialAnatomyClassifier:
         self._point_coords: np.ndarray | None = None
         self._ancestors: dict[int, set[int]] = {}
         self._generation: dict[int, int] = {}
+        self._branch_sem_codes: list[str] = []
         self._carina_mm = np.array([13.4, -7.0, 42.4], dtype=float)
+        self._is_legacy_115 = False
         if iges_path and os.path.isfile(iges_path):
             self._load(iges_path)
 
@@ -97,6 +109,18 @@ class BronchialAnatomyClassifier:
             self._kdtree = cKDTree(self._point_coords)
             self._generation = gen
             self._ancestors = anc
+            self._is_legacy_115 = (n_segs == 115 and root_idx == 9)
+            routes_file = Path(iges_path).with_name("centerline_routes.json")
+            if routes_file.is_file():
+                try:
+                    rdata = json.loads(routes_file.read_text(encoding="utf-8"))
+                    if isinstance(rdata.get("carina_mm"), list) and len(rdata["carina_mm"]) == 3:
+                        self._carina_mm = np.asarray(rdata["carina_mm"], dtype=float)
+                    codes = rdata.get("branch_sem_codes")
+                    if isinstance(codes, list) and len(codes) == n_segs:
+                        self._branch_sem_codes = [str(c or "") for c in codes]
+                except Exception:
+                    pass
             self.ready = True
         except Exception:
             self.ready = False
@@ -130,8 +154,16 @@ class BronchialAnatomyClassifier:
         # Carina bifurcation zone & Generation 0 Trachea
         if float(np.linalg.norm(pt - self._carina_mm)) < 7.5:
             return "Carina · L0" if en else "气管隆突 · L0"
-        if g == 0 or seg_id == 9:
+        if g == 0 or (self._is_legacy_115 and seg_id == 9):
             return "Trachea · L0" if en else "主气管 · L0"
+
+        if not self._is_legacy_115:
+            if 0 <= seg_id < len(self._branch_sem_codes):
+                sem_code = self._branch_sem_codes[seg_id]
+                if sem_code and sem_code != "trachea" and sem_code in ATM26_SEGMENT_NAMES_ZH_EN:
+                    zh_name, en_name = ATM26_SEGMENT_NAMES_ZH_EN[sem_code]
+                    return f"{en_name} · L{g}" if en else f"{zh_name} · L{g}"
+            return self._classify_topological_ct(pt, g, en=en)
 
         # Right bronchial tree (subtree of segment 8: short 22mm RMB -> RUL + BI -> RML + RLL)
         if 8 in anc:
@@ -212,6 +244,30 @@ class BronchialAnatomyClassifier:
             return f"Left Bronchus · L{g}" if en else f"左支气管 · L{g}"
 
         return self._fallback_geometric(pt, en=en)
+
+    def _classify_topological_ct(self, pt: np.ndarray, g: int, *, en: bool = False) -> str:
+        """Topological + carina-referenced classification for custom CT airway trees."""
+        cx, cy, cz = (float(v) for v in self._carina_mm)
+        dx = float(pt[0]) - cx
+        dy = float(pt[1]) - cy
+        dz = float(pt[2]) - cz
+        if dx >= 0.0:
+            if g == 1:
+                return "R. Main Bronchus · L1" if en else "右主支气管 · L1"
+            if dy < 24.0:
+                return f"R. Upper Lobe · L{g}" if en else f"右上叶支气管 · L{g}"
+            if dy < 52.0 and g == 2:
+                return "Bronchus Intermedius · L2" if en else "右中间支气管 · L2"
+            if dz >= 20.0 and dy < 80.0:
+                return f"R. Middle Lobe · L{g}" if en else f"右中叶支气管 · L{g}"
+            return f"R. Lower Lobe · L{g}" if en else f"右下叶支气管 · L{g}"
+        if g == 1:
+            return "L. Main Bronchus · L1" if en else "左主支气管 · L1"
+        if dy < 42.0:
+            if dz >= 18.0 and g >= 3:
+                return f"Lingular Bronchus · L{g}" if en else f"左舌叶支气管 · L{g}"
+            return f"L. Upper Lobe · L{g}" if en else f"左上叶支气管 · L{g}"
+        return f"L. Lower Lobe · L{g}" if en else f"左下叶支气管 · L{g}"
 
     @staticmethod
     def _fallback_geometric(pt: np.ndarray, *, en: bool = False) -> str:

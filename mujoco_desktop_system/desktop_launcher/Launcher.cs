@@ -16,8 +16,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("BronchTwin")]
 [assembly: AssemblyDescription("V1 workbench and Blender simulation")]
 [assembly: AssemblyProduct("BronchTwin")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
 
 namespace BronchoscopeDesktop {
     internal sealed class Options {

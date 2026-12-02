@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 try:
     import bpy
 except ModuleNotFoundError as exc:

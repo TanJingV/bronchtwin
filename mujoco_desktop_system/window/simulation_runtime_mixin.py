@@ -246,20 +246,33 @@ class SimulationRuntimeMixin:
             self.sim_toggle_btn.setChecked(True)
 
     def _populate_mujoco_models(self):
+        from ct_reconstruction import list_generated_ct_models
         self.sim_model_combo.clear()
-        candidate_paths = []
+        candidate_items = []
         meshes_dir = os.path.join(PROJECT_ROOT, "meshes")
         if os.path.isdir(meshes_dir):
             for name in sorted(os.listdir(meshes_dir)):
                 if name.lower().endswith(".xml"):
-                    candidate_paths.append(os.path.join(meshes_dir, name))
-        if DEFAULT_MUJOCO_XML not in candidate_paths and os.path.exists(DEFAULT_MUJOCO_XML):
-            candidate_paths.insert(0, DEFAULT_MUJOCO_XML)
+                    candidate_items.append((name, os.path.join(meshes_dir, name)))
+        if not any(os.path.normcase(p) == os.path.normcase(DEFAULT_MUJOCO_XML) for _, p in candidate_items):
+            if os.path.exists(DEFAULT_MUJOCO_XML):
+                candidate_items.insert(0, (os.path.basename(DEFAULT_MUJOCO_XML), DEFAULT_MUJOCO_XML))
+        for ct_m in list_generated_ct_models():
+            xml_p = ct_m["mujoco_xml_path"]
+            label = f"[CT] {ct_m.get('model_name', ct_m.get('model_id'))} ({ct_m.get('branch_count', '?')}分支)"
+            candidate_items.append((label, xml_p))
 
-        for path in candidate_paths:
-            self.sim_model_combo.addItem(os.path.basename(path), path)
+        for label, path in candidate_items:
+            self.sim_model_combo.addItem(label, path)
 
-        default_index = self.sim_model_combo.findData(DEFAULT_MUJOCO_XML)
+        target_xml = getattr(self, "mujoco_xml_path", None) or DEFAULT_MUJOCO_XML
+        default_index = -1
+        for i in range(self.sim_model_combo.count()):
+            if os.path.normcase(str(self.sim_model_combo.itemData(i))) == os.path.normcase(str(target_xml)):
+                default_index = i
+                break
+        if default_index < 0:
+            default_index = self.sim_model_combo.findData(DEFAULT_MUJOCO_XML)
         if default_index >= 0:
             self.sim_model_combo.setCurrentIndex(default_index)
 
@@ -451,6 +464,10 @@ class SimulationRuntimeMixin:
         self._sim_segmentation_was_running = segmenting
 
     def _resolve_bronch_mesh_path(self):
+        from ct_reconstruction import find_ct_model_manifest_for_xml
+        ct_manifest = find_ct_model_manifest_for_xml(getattr(self, "mujoco_xml_path", None))
+        if ct_manifest and os.path.isfile(ct_manifest.get("visual_stl_path", "")):
+            return ct_manifest["visual_stl_path"]
         preferred = os.path.join(BASE_DIR, "支气管.stl")
         if os.path.exists(preferred):
             return preferred
@@ -650,6 +667,10 @@ class SimulationRuntimeMixin:
         self.plotter.render()
 
     def _resolve_centerline_iges_path(self):
+        from ct_reconstruction import find_ct_model_manifest_for_xml
+        ct_manifest = find_ct_model_manifest_for_xml(getattr(self, "mujoco_xml_path", None))
+        if ct_manifest and os.path.isfile(ct_manifest.get("centerline_igs_path", "")):
+            return ct_manifest["centerline_igs_path"]
         candidates = [
             os.path.join(BASE_DIR, "老模型中心线.igs"),
             os.path.join(PROJECT_ROOT, "老模型中心线.igs"),
@@ -665,6 +686,115 @@ class SimulationRuntimeMixin:
                 if name.lower().endswith((".igs", ".iges")):
                     return os.path.join(directory, name)
         raise FileNotFoundError("未找到中心线 IGES 文件，请确认 window/老模型中心线.igs 存在。")
+
+    def _resolve_trachea_start_point(self):
+        from ct_reconstruction import find_ct_model_manifest_for_xml
+        ct_manifest = find_ct_model_manifest_for_xml(getattr(self, "mujoco_xml_path", None))
+        if ct_manifest and isinstance(ct_manifest.get("trachea_root_mm"), list) and len(ct_manifest["trachea_root_mm"]) == 3:
+            return [float(v) for v in ct_manifest["trachea_root_mm"]]
+        return [9.1551647, -94.828995, 43.316994]
+
+    def activate_airway_model_package(self, mujoco_xml_path: str, *, restart_simulation: bool = True):
+        """Hot-switch the active 3D airway mesh, centerline IGES, planner & MuJoCo/Blender simulation."""
+        xml_abs = os.path.abspath(mujoco_xml_path)
+        if not os.path.isfile(xml_abs):
+            raise FileNotFoundError(f"仿真模型 XML 不存在: {xml_abs}")
+
+        if getattr(self, "auto_nav_state", None) in ("running", "paused"):
+            self.stop_auto_navigation("model_changed")
+        was_sim_running = bool(getattr(self, "is_simulation_mode", False) and self.mujoco_simulator is not None)
+        if was_sim_running and hasattr(self, "sim_toggle_btn"):
+            self.sim_toggle_btn.setChecked(False)
+
+        self.mujoco_xml_path = xml_abs
+        self._populate_mujoco_models()
+
+        # Clear previous planned route, auto-navigation guide trajectories & endpoint actors
+        self.smoothpath = []
+        self.all_points = []
+        self.auto_nav_original_path = None
+        self.auto_nav_safe_path = None
+        self.auto_nav_feedback_path = None
+        self.auto_nav_tracking_path = None
+        self.auto_nav_target_index = 0
+        self.auto_nav_passed_count = 0
+        self._safe_branch_planner_key = None
+        if hasattr(self, "safe_branch_planner"):
+            delattr(self, "safe_branch_planner")
+        for attr in ("path_actor", "endpoint_actor", "auto_remaining_path_actor", "auto_target_actor"):
+            actor = getattr(self, attr, None)
+            if actor is not None:
+                try:
+                    self.plotter.remove_actor(actor)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if hasattr(self, "virtual_view") and self.virtual_view is not None:
+            for vattr in ("path_actor_virtual", "auto_remaining_path_actor_virtual", "auto_target_actor_virtual"):
+                vactor = getattr(self, vattr, None)
+                if vactor is not None:
+                    try:
+                        self.virtual_view.remove_actor(vactor)
+                    except Exception:
+                        pass
+                    setattr(self, vattr, None)
+        for actor in getattr(self, "picked_point_actors", []) or []:
+            try:
+                self.plotter.remove_actor(actor)
+            except Exception:
+                pass
+        self.picked_point_actors = []
+
+        # Reload 3D anatomy mesh in left PyVista viewport and virtual endoscope viewport
+        bronch_mesh_path = self._resolve_bronch_mesh_path()
+        self.mesh = pv.read(bronch_mesh_path)
+        if getattr(self, "lung_overview_actor", None) is not None:
+            try:
+                self.plotter.remove_actor(self.lung_overview_actor)
+            except Exception:
+                pass
+        from mujoco_desktop_system.rendering_v2.profiles import add_lung_overview
+        self.lung_overview_actor = add_lung_overview(self.plotter, self.mesh)
+        self.plotter.reset_camera()
+        self.plotter.render()
+
+        if hasattr(self, "virtual_view") and self.virtual_view is not None:
+            if getattr(self, "virt_lung_actor", None) is not None:
+                try:
+                    self.virtual_view.remove_actor(self.virt_lung_actor)
+                except Exception:
+                    pass
+            from mujoco_desktop_system.rendering_v2.vtk_mucosa import add_endoscope_lung
+            self.virt_lung_actor = add_endoscope_lung(self.virtual_view, self.mesh)
+            self.virtual_view.render()
+
+        # Reload centerline classifier & default distal target endpoint
+        from bronchial_anatomy import BronchialAnatomyClassifier
+        from ct_reconstruction import find_ct_model_manifest_for_xml
+        try:
+            iges_file = self._resolve_centerline_iges_path()
+        except Exception:
+            iges_file = None
+        self._anatomy_classifier = BronchialAnatomyClassifier(iges_file)
+        ct_manifest = find_ct_model_manifest_for_xml(xml_abs)
+        if ct_manifest and ct_manifest.get("sample_terminals_mm"):
+            self.endpoint = list(ct_manifest["sample_terminals_mm"][0])
+        else:
+            self.endpoint = [50.776901, 144.23911, 39.526905]
+
+        if hasattr(self, "refresh_automation_path_status"):
+            self.refresh_automation_path_status()
+
+        # Restart or launch MuJoCo + Blender simulation on the newly selected model
+        if restart_simulation and (was_sim_running or getattr(self, "initial_environment", "real") == "simulation"):
+            if hasattr(self, "sim_toggle_btn"):
+                self.sim_toggle_btn.setChecked(True)
+
+        model_title = ct_manifest.get("model_name") if ct_manifest else os.path.basename(xml_abs)
+        if hasattr(self, "workbench_status_msg"):
+            self.workbench_status_msg.setText(
+                f"当前三维气道模型已切换：{model_title} · 可右键选择导航终点并生成规划路径"
+            )
 
     def _resolve_segmentation_weights_path(self):
         weights_name = "1205weights_49.pth"
